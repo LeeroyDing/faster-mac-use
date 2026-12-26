@@ -1,5 +1,6 @@
 # Faster Mac Use + Browser Routing
 
 1. On macOS, prefer APIs, CLIs, or `search_web` before opening any browser.
-2. Load the `browser-routing` skill for interactive web pages, logged-in Chrome tabs, local dev QA, or native macOS apps; prefer `faster-mac-use` (`cua` MCP) over the built-in browser subagent and clean up agent-opened tabs when done.
-3. CAPTCHAs in FMU tabs: FMU solves them in the user's own browser on their behalf (inside `waitFor`/Submit clicks, `tab.solveCaptcha()`, then `tab.captchaTiles()` from its grid screenshot); use that before asking the user to tick the box.
+2. Load `browser-routing` for interactive pages, Chrome, local QA and Mac apps. Prefer `faster-mac-use` (`cua` MCP). Close agent tabs when done.
+3. For authorized access, submit the matching saved login and 2FA via Agent Autofill handles and resume without prompting. Confirm other submissions and payments.
+4. Ask for CAPTCHA help only after FMU fails (`waitFor`, Submit, `tab.solveCaptcha()`, `tab.captchaTiles()`).
