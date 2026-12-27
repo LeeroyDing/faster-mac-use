@@ -555,6 +555,8 @@ def audit_adapter_for_secrets(adapter: dict[str, Any]) -> list[str]:
             for k, v in obj.items():
                 k_low = str(k).lower().strip()
                 sub = f"{trail}.{k}" if trail else str(k)
+                if k_low.startswith("_"):
+                    continue  # loader metadata such as _path is local bookkeeping, never adapter content
                 if k_low == "cookie" and ".bindings[" in trail and "header" in obj:
                     continue  # descriptor references a cookie name, never its value
                 if k_low in _SECRET_HEADER_NAMES:
