@@ -1259,15 +1259,18 @@ def _run_site_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
             return 2
         site_name = rest[0]
         action_name = next((item for item in rest[1:] if not item.startswith("--")), None)
+        heal_args, _heal_opts = _parse_kv_flags([item for item in rest[1:] if item != action_name])
         entry = bin_path if (bin_path and bin_path.is_file()) else Path(__file__).resolve()
         try:
             if os.environ.get("FMU_HOME") or os.environ.get("FMU_SITES_DIR"):
                 from fmu.site_compiler import heal_site
-                result = heal_site(site_name, action_name)
+                result = heal_site(site_name, action_name, args=heal_args)
             else:
                 request = {"headlessify": {"op": "heal", "domain": site_name}}
                 if action_name:
                     request["headlessify"]["action"] = action_name
+                if heal_args:
+                    request["headlessify"]["args"] = heal_args
                 out = execute_via_daemon(request, entry)
                 try:
                     result = json.loads(out)
