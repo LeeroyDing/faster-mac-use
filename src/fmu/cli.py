@@ -1258,8 +1258,10 @@ def _run_site_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
             sys.stderr.write("Usage: fmu site heal <site> [action] [--json]\n")
             return 2
         site_name = rest[0]
-        action_name = next((item for item in rest[1:] if not item.startswith("--")), None)
-        heal_args, _heal_opts = _parse_kv_flags([item for item in rest[1:] if item != action_name])
+        action_index = next((i for i, item in enumerate(rest[1:], 1) if not item.startswith("--")), None)
+        action_name = rest[action_index] if action_index is not None else None
+        heal_tokens = rest[1:action_index] + rest[action_index + 1:] if action_index is not None else rest[1:]
+        heal_args, _heal_opts = _parse_kv_flags(heal_tokens)
         entry = bin_path if (bin_path and bin_path.is_file()) else Path(__file__).resolve()
         try:
             if os.environ.get("FMU_HOME") or os.environ.get("FMU_SITES_DIR"):
