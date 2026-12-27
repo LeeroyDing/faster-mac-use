@@ -28,7 +28,7 @@ import threading
 import time
 from typing import Any, Callable
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+from urllib.parse import quote, parse_qsl, urlencode, urlparse, urlunparse
 from urllib.request import Request, urlopen
 
 import yaml  # type: ignore[import-untyped]
@@ -555,6 +555,8 @@ def audit_adapter_for_secrets(adapter: dict[str, Any]) -> list[str]:
             for k, v in obj.items():
                 k_low = str(k).lower().strip()
                 sub = f"{trail}.{k}" if trail else str(k)
+                if k_low == "cookie" and ".bindings[" in trail and "header" in obj:
+                    continue  # descriptor references a cookie name, never its value
                 if k_low in _SECRET_HEADER_NAMES:
                     if isinstance(v, str) and v.strip() and not _TEMPLATE_VAR_RE.fullmatch(v.strip()):
                         violations.append(f"{sub}: raw sensitive header literal not allowed")
@@ -1005,7 +1007,7 @@ def render_template(val: Any, args: dict[str, Any]) -> Any:
         exact = _TEMPLATE_VAR_RE.fullmatch(val.strip())
         if exact:
             key = exact.group(1)
-            if key in args and args[key] is not None:
+            if key in args:
                 return args[key]
         def _repl(match: re.Match[str]) -> str:
             k = match.group(1)
@@ -1293,11 +1295,11 @@ def _build_request_url_and_payload(action: dict[str, Any], user_args: dict[str, 
 
     req = action.get("request") or {}
     method = str(req.get("method") or "GET").upper()
-    url = str(render_template(req.get("url") or "", merged_args))
+    url = _TEMPLATE_VAR_RE.sub(lambda m: quote(str(merged_args[m[1]]), safe=""), req.get("url") or "")
     query_spec = req.get("query") or {}
     if query_spec:
         rendered_q = render_template(query_spec, merged_args)
-        pairs = [(str(k), str(v)) for k, v in rendered_q.items() if v is not None and not _TEMPLATE_VAR_RE.fullmatch(str(v))]
+        pairs = [(str(k), str(v).lower() if isinstance(v, bool) else str(v)) for k, v in rendered_q.items() if v is not None and not _TEMPLATE_VAR_RE.fullmatch(str(v))]
         if pairs:
             sep = "&" if "?" in url else "?"
             url = f"{url}{sep}{urlencode(pairs, doseq=True)}"
@@ -1347,6 +1349,7 @@ def save_adapter(
     *,
     sites_dir: Path | str | None = None,
     merge: bool = True,
+    backup: bool = False,
 ) -> Path:
     clean = {k: v for k, v in adapter.items() if not str(k).startswith("_")}
     dom = normalize_domain(clean.get("domain"))
@@ -1377,6 +1380,10 @@ def save_adapter(
                 if existing.get("auto_learned") is False:
                     clean["auto_learned"] = False
 
+        if merge and existing and audit_adapter_for_secrets(clean):
+            raise ValueError("Merged adapter failed secret audit")
+        if backup:
+            _write_private_text(dest.with_suffix(".yaml.bak"), dest.read_text(encoding="utf-8"))
         _write_private_text(dest, _dump_adapter_text(clean))
         with _ADAPTER_CACHE_LOCK:
             _ADAPTER_CACHE.pop(str(dest), None)
@@ -1472,6 +1479,8 @@ def probe_and_verify_action(
         tiers = ["page_fetch"]
     elif auth_kind == "cookie_to_header":
         tiers = ["page_fetch", "mv3_fetch"]
+    elif auth_kind == "chrome_session" and action.get("compiled"):
+        tiers = ["mv3_fetch", "page_fetch"]
     elif auth_kind == "chrome_session":
         tiers = ["http", "mv3_fetch", "page_fetch"]
     else:
@@ -1518,7 +1527,11 @@ def probe_and_verify_action(
                 updated["extract"] = inferred_extract
             if not updated.get("contract") or not updated["contract"].get("shape_hash"):
                 updated["contract"] = inferred_contract
-            projected = extract_projection(payload, updated.get("extract"), merged_args)
+            if action.get("compiled"):
+                from fmu.site_compiler import project
+                projected = project(payload, updated["extract"], merged_args)
+            else:
+                projected = extract_projection(payload, updated.get("extract"), merged_args)
             proj_chars = len(json.dumps(projected, ensure_ascii=False)) if projected is not None else 0
             raw_chars = int(res.get("rawBytes") or len(str(res.get("body") or "")) or proj_chars)
             updated["bench"] = {
@@ -1585,33 +1598,90 @@ def run_site_action(
     action_name: str,
     args: dict[str, Any] | None = None,
     *,
+    pages: int = 1,
+    auto_heal: bool = False,
+    relogin=None,
     confirm_write: bool = False,
     raw: bool = False,
     adapter_path: Path | str | None = None,
     sites_dir: Path | str | None = None,
-    bg_fetch_fn: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
-    tab_fetch_fn: Callable[[str, str, dict[str, Any]], dict[str, Any]] | None = None,
-    macro_fn: Callable[[str, str, dict[str, Any]], Any] | None = None,
+    bg_fetch_fn=None,
+    tab_fetch_fn=None,
+    macro_fn=None,
 ) -> dict[str, Any]:
-    """Execute a verified site adapter action with write-gate, rate-limiting, and contract drift detection."""
-    adapter: dict[str, Any] | None = None
-    if adapter_path is not None:
-        ap = Path(adapter_path).expanduser()
-        if ap.is_file():
-            adapter = _read_adapter_cached(ap)
-    if adapter is None:
-        adapter = load_adapter(site_or_domain, sites_dir=sites_dir)
+    adapter = _read_adapter_cached(Path(adapter_path).expanduser()) if adapter_path else load_adapter(site_or_domain, sites_dir=sites_dir)
     if not adapter:
         return {"ok": False, "error": f"No site adapter found for '{site_or_domain}'"}
-    actions = adapter.get("actions") or {}
-    action = actions.get(action_name)
-    if not isinstance(action, dict):
-        avail = ", ".join(sorted(actions.keys())) or "(none)"
-        return {"ok": False, "error": f"Unknown action '{action_name}' on '{adapter['domain']}'. Available: {avail}"}
+    action = adapter["actions"].get(action_name)
+    if not action:
+        return {"ok": False, "error": f"Unknown action '{action_name}'. Available: {', '.join(sorted(adapter['actions']))}"}
+    pagination = action.get("pagination")
+    read = action.get("side_effect", "read") == "read"
+    if pages < 1 or (pages > 1 and (not pagination or not read)):
+        return {"ok": False, "error": "Use --pages N with a paginated read action and N >= 1"}
+    current = dict(args or {})
+    if action.get("compiled"):
+        from fmu.site_compiler import coerce_args
+        current = coerce_args(action, current)
+    rows, attempts = [], []
+    elapsed = 0.0
+    seen = set()
+    login_attempted = False
+    tier = action.get("tier", "http")
+    for page in range(pages):
+        while True:
+            result = _run_site_action_once(
+                adapter, action_name, current, tier=tier, confirm_write=confirm_write, raw=raw,
+                bg_fetch_fn=bg_fetch_fn, tab_fetch_fn=tab_fetch_fn, macro_fn=macro_fn,
+            )
+            elapsed += result.get("ms", 0)
+            if result["ok"] or not auto_heal or not read:
+                break
+            status = result.get("status", 0)
+            if status == 404 or status == 429 or status >= 500:
+                break
+            if status in (401, 403) and not login_attempted and relogin and tier != "http":
+                login_attempted = True
+                attempts.append("L1")
+                if relogin(action["request"]["url"]):
+                    continue
+            if tier == "http" and bg_fetch_fn:
+                tier = "mv3_fetch"
+            elif tier in ("http", "mv3_fetch") and tab_fetch_fn:
+                tier = "page_fetch"
+            else:
+                break
+            attempts.append("L2")
+        if attempts:
+            result["healing"] = attempts
+        cursor = result.pop("_cursor", None)
+        if not result["ok"] or pages == 1:
+            return result
+        data = result["data"]
+        rows.extend(data if isinstance(data, list) and not raw else [data])
+        if page + 1 == pages or data == []:
+            break
+        key = pagination["arg"]
+        start = current.get(key, action["args"][key].get("default"))
+        if pagination["mode"] == "cursor":
+            if not cursor or cursor == start or cursor in seen:
+                break
+            seen.add(cursor)
+            current[key] = cursor
+        else:
+            step = pagination.get("step", 1)
+            if pagination["mode"] == "offset" and "step" not in pagination:
+                step = current.get("limit", action["args"].get("limit", {}).get("default", len(data)))
+            current[key] = int(start) + step
+    result.update(data=rows, pages=page + 1, ms=round(elapsed, 2), est_tokens=(len(json.dumps(rows)) + 3) // 4)
+    return result
 
-    domain = str(adapter["domain"])
-    side_effect = str(action.get("side_effect") or "read").lower()
-    tier = str(action.get("tier") or "http").lower()
+
+def _run_site_action_once(adapter, action_name, args, *, tier, confirm_write, raw,
+                          bg_fetch_fn, tab_fetch_fn, macro_fn):
+    action = adapter["actions"][action_name]
+    domain = adapter["domain"]
+    side_effect = action.get("side_effect", "read")
 
     if tier == "dom_macro":
         if side_effect != "read" and not confirm_write:
@@ -1640,7 +1710,8 @@ def run_site_action(
             "action": action_name,
             "side_effect": side_effect,
             "tier": tier,
-            "preview": {"method": method, "url": url, "headers": headers, "body": body},
+            "preview": action["request"] if action.get("compiled") else
+                       {"method": method, "url": url, "headers": headers, "body": body},
             "message": "Write action blocked pending explicit user confirmation (re-run with --confirm-write / confirmWrite=true).",
         }
 
@@ -1690,7 +1761,7 @@ def run_site_action(
     if status in (429, 502, 503, 504) or status == 0:
         is_rl = status == 429
         trans_label = "RATE_LIMITED" if is_rl else "TRANSIENT_ERROR"
-        trans_msg = str(res.get("error") or f"HTTP {status}")
+        trans_msg = f"HTTP {status}" if action.get("compiled") else str(res.get("error") or f"HTTP {status}")
         record_perf_event(
             {
                 "surface": "headlessify",
@@ -1726,7 +1797,7 @@ def run_site_action(
 
     ok_contract, reason = verify_contract(status, payload, action.get("contract"))
     if not ok_contract:
-        drift_msg = reason or str(res.get("error") or f"HTTP {status}")
+        drift_msg = "HTTP or schema mismatch" if action.get("compiled") else reason or str(res.get("error") or f"HTTP {status}")
         record_perf_event(
             {
                 "surface": "headlessify",
@@ -1752,7 +1823,20 @@ def run_site_action(
             "heal_command": f"fmu headlessify heal {domain}",
         }
 
-    data = payload if raw else extract_projection(payload, action.get("extract"), merged_args)
+    cursor = None
+    pagination = action.get("pagination", {})
+    if pagination.get("mode") == "cursor":
+        from fmu.site_compiler import _cursor_path
+        path = pagination.get("next") or _cursor_path(payload)
+        if path:
+            info = _resolve_dotted(payload, path.rpartition(".")[0])
+            if info.get("hasNextPage") is not False:
+                cursor = _resolve_dotted(payload, path)
+    if action.get("compiled"):
+        from fmu.site_compiler import project
+        data = project(payload, action["extract"], merged_args)
+    else:
+        data = payload if raw else extract_projection(payload, action.get("extract"), merged_args)
     if data is None and payload is None:
         data = res.get("body", "")
     est_tokens = max(1, (len(json.dumps(data, ensure_ascii=False)) + 3) // 4)
@@ -1775,6 +1859,7 @@ def run_site_action(
         "status": status,
         "ms": elapsed_ms,
         "est_tokens": est_tokens,
+        "_cursor": cursor,
         "data": data,
     }
 
