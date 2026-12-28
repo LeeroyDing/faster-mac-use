@@ -17,7 +17,8 @@ ax_sock = home / "ax.sock"
 cache = Path.home() / ("Library/Caches" if sys.platform == "darwin" else ".cache")
 os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", str(cache / "ms-playwright"))
 for name in ("FMU_CDP_URL", "FMU_CHROME_CDP_URL", "FMU_TRACE", "FMU_MACROS_DIR", "FMU_SITES_DIR",
-             "FMU_DOWNLOAD_DIR", "FMU_CACHE_DIR"):
+             "FMU_DOWNLOAD_DIR", "FMU_CACHE_DIR", "ORCA_AGENT_SESSION_ID", "ORCA_TERMINAL_HANDLE",
+             "ORCA_USER_DATA_PATH", "ORCA_DISPATCH_ID", "ORCA_ITEM_NUMBER", "ORCA_ITEM_ID"):
     os.environ.pop(name, None)
 os.environ.update(
     HOME=str(home),

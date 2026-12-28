@@ -449,6 +449,12 @@ class BrowserEngine:
                 if mtype == "tabClaimed":
                     TabLedger().sync([msg], incremental=True)
                     new_id = msg["tabId"]
+                    owner_str = str(msg.get("owner") or "")
+                    if owner_str:
+                        for cl in self.clients.live():
+                            if cl.owner == owner_str and cl.orca_context:
+                                TabLedger().attach_orca(tab_key(profile, new_id), cl.orca_context)
+                                break
                 else:
                     old_id, new_id = msg["oldTabId"], msg["newTabId"]
                     for session in self._tabs.values():
@@ -1502,6 +1508,14 @@ class BrowserEngine:
                         reuse_url if reuse_url is not None else (url if reuse_existing else None),
                     )
                 if record_open and not ext_res.get("reused"):
+                    from fmu.request import orca_context_var
+
+                    orca_ctx = orca_context_var.get()
+                    if not orca_ctx and rpc_params.get("owner"):
+                        for cl in self.clients.live():
+                            if cl.owner == rpc_params["owner"] and cl.orca_context:
+                                orca_ctx = cl.orca_context
+                                break
                     accepted = False
                     try:
                         self.record_ledger_tab(
@@ -1513,6 +1527,7 @@ class BrowserEngine:
                             url=actual_url,
                             keep=bool(keep),
                             group_title=session_name,
+                            orca=orca_ctx,
                             recycled=bool(ext_res.get("recycled")),
                         )
                         accepted = True
@@ -2912,6 +2927,7 @@ class BrowserEngine:
         url: str,
         keep: bool,
         group_title: str | None = None,
+        orca: dict[str, Any] | None = None,
         recycled: bool = False,
     ) -> None:
         try:
@@ -2924,20 +2940,29 @@ class BrowserEngine:
                 url=url,
                 keep_open=bool(keep),
                 group_title=group_title,
+                orca=orca,
                 recycled=recycled,
             )
         except OSError:
             pass
 
-    def reap_agent_tabs(self, rows: list[dict[str, Any]], *, reason: str, dry_run: bool = False) -> dict[str, Any]:
+    def reap_agent_tabs(
+        self,
+        rows: list[dict[str, Any]],
+        *,
+        reason: str,
+        dry_run: bool = False,
+        allow_protected_pages: bool = False,
+    ) -> dict[str, Any]:
         """Close ledger rows through the extension, which re-verifies FMU ownership and every safety guard first."""
         if not rows:
             return {"reapedTabs": [], "skipped": []}
         if self._ext_bridge_inst is None or not self._ext_bridge.is_connected():
             return {"reapedTabs": [], "skipped": [{"tabId": int(r["tab_id"]), "reason": "bridge-offline"} for r in rows]}
-        params = {
+        params: dict[str, Any] = {
             "reason": reason,
             "dryRun": bool(dry_run),
+            **({"allowProtectedPages": True} if allow_protected_pages else {}),
             "tabs": [
                 {
                     "profileId": r.get("profile_id") or "",
@@ -2968,9 +2993,9 @@ class BrowserEngine:
         now: float | None = None,
         keep_chrome_ids: set[int] | None = None,
     ) -> dict[str, Any]:
-        """Dead-owner and ended-session reaper: ledger rows past their grace period, respecting keeps and human touches.
+        """Dead-owner, closed-Orca-card, and ended-session reaper: ledger rows past grace, respecting keeps and human touches.
 
-        Unexpired keeps remain protected even after owner death.
+        Unexpired keeps remain protected even after owner death or card closure.
         """
         pol = policy or get_tab_cleanup_policy()
         if pol.get("mode") != "safe-reap":
@@ -2980,9 +3005,11 @@ class BrowserEngine:
             idle_sec=float(pol["reapIdleSec"]),
             orphan_grace_sec=float(pol["orphanGraceSec"]),
             session_end_grace_sec=float(pol["sessionEndGraceSec"]),
+            card_close_grace_sec=float(pol.get("orcaCardCloseGraceSec", 15)),
         )
         live = {tab_key(t.get("profileId") or "", t["tabId"]): t for t in live_tabs or [] if t.get("opened")}
-        due, skipped = [], []
+        _SOFT_PAGE_GUARDS = frozenset(("auth-or-payment-url", "auth-or-payment-title", "stateful-workspace"))
+        due, card_due, skipped = [], [], []
         for row in rows:
             if not row["orphan_due"]:
                 continue
@@ -2996,30 +3023,45 @@ class BrowserEngine:
                 reason = ""
             if reason == "user-touched" and row["release_touch"]:
                 reason = ""
+            is_card_closed = row["status"] == "orphan-orca-card-closed"
+            if is_card_closed and reason in _SOFT_PAGE_GUARDS:
+                reason = ""
             if row["keep_effective"] or (keep_chrome_ids and row["tab_id"] in keep_chrome_ids):
                 reason = reason or "keep"
             if row.get("user_touched") and not row["release_touch"]:
                 reason = reason or "user-touched"
             if reason:
                 skipped.append({"profileId": row["profile_id"], "tabId": row["tab_id"], "reason": reason})
+            elif is_card_closed:
+                card_due.append(row)
             else:
                 due.append(row)
-        result = self.reap_agent_tabs(due, reason="orphan-owner")
-        return {**result, **_skip_summary(skipped + result["skipped"])}
+        res_owner = self.reap_agent_tabs(due, reason="orphan-owner")
+        res_card = self.reap_agent_tabs(card_due, reason="orca-card-closed", allow_protected_pages=True)
+        reaped = list(res_owner["reapedTabs"]) + list(res_card["reapedTabs"])
+        return {"reapedTabs": reaped, **_skip_summary(skipped + res_owner["skipped"] + res_card["skipped"])}
 
     def agent_tabs_report(
         self,
         *,
         cleanup: bool = False,
+        close: bool = False,
         dry_run: bool = False,
         idle_minutes: float | None = None,
         orphans_only: bool = False,
+        item: int | None = None,
+        session: str | None = None,
+        stale: bool = False,
+        force: bool = False,
         now: float | None = None,
     ) -> dict[str, Any]:
-        """`fmu tabs status|cleanup`: classify every live tab and act only on FMU-opened, ledger-tracked ones."""
+        """`fmu tabs status|cleanup|close`: classify live tabs and act only on FMU-opened, ledger-tracked ones."""
+        from fmu.orca_context import default_orca_data_dir, resolve_item_match_keys
+
         pol = get_tab_cleanup_policy()
         idle_sec = float(idle_minutes) * 60.0 if idle_minutes is not None else float(pol["reapIdleSec"])
         cur = time.time() if now is None else float(now)
+        acting = bool(cleanup or close)
         live: list[dict[str, Any]] = []
         self.sweep_tabs(dry_run=True, now_ms=int(cur * 1000), live_tabs=live)
         ledger = TabLedger()
@@ -3030,14 +3072,46 @@ class BrowserEngine:
                 idle_sec=idle_sec,
                 orphan_grace_sec=float(pol["orphanGraceSec"]),
                 session_end_grace_sec=float(pol["sessionEndGraceSec"]),
-                manual=cleanup,
+                card_close_grace_sec=float(pol.get("orcaCardCloseGraceSec", 15)),
+                manual=acting,
             )
         }
+        item_num = int(item) if item is not None and int(item) > 0 else None
+        session_filter = str(session or "").strip() or None
+        has_selector = item_num is not None or session_filter is not None
+        item_dispatches: set[str] = set()
+        item_chats: set[str] = set()
+        if item_num is not None:
+            dirs = [default_orca_data_dir()] + [
+                Path(str(r["orca_data_dir"])) for r in rows.values() if r.get("orca_data_dir")
+            ]
+            item_dispatches, item_chats = resolve_item_match_keys(item_num, data_dirs=dirs)
+
+        def _matches_selector(row: dict[str, Any]) -> bool:
+            if item_num is not None:
+                item_hit = (
+                    int(row.get("orca_item") or 0) == item_num
+                    or (bool(row.get("orca_dispatch_id")) and row["orca_dispatch_id"] in item_dispatches)
+                    or (bool(row.get("orca_session_id")) and row["orca_session_id"] in item_chats)
+                )
+                if not item_hit:
+                    return False
+            if session_filter is not None:
+                candidates = {
+                    str(row.get(k) or "").strip()
+                    for k in ("orca_session_id", "session_id", "orca_dispatch_id", "orca_terminal_handle", "owner")
+                }
+                if session_filter not in candidates:
+                    return False
+            return True
+
+        _SOFT_PAGE_GUARDS = frozenset(("auth-or-payment-url", "auth-or-payment-title", "stateful-workspace"))
         tabs_out: list[dict[str, Any]] = []
         counts = {"total": len(live), "human": 0, "agent": 0, "active": 0, "idle": 0, "orphaned": 0, "keep": 0, "reapable": 0}
         windows: set[Any] = set()
         groups: set[Any] = set()
         plan: list[dict[str, Any]] = []
+        matched_rows: list[dict[str, Any]] = []
         for t in live:
             profile = t.get("profileId") or ""
             windows.add((profile, t.get("windowId")))
@@ -3061,55 +3135,126 @@ class BrowserEngine:
             orphan = status.startswith("orphan")
             keep_bucket = str(t.get("reason") or "").startswith("keep")
             touch_held = row.get("user_touched") and not row["release_touch"]
-            other_guard = t.get("bucket") == "C" and not keep_bucket and t.get("reason") != "user-touched"
-            protected = other_guard or keep_held or touch_held
-            eligible = (orphan and row["orphan_due"]) if orphans_only else (orphan or status == "idle")
+            t_reason = str(t.get("reason") or "")
+            allow_soft = has_selector or status == "orphan-orca-card-closed"
+            other_guard = (
+                t.get("bucket") == "C"
+                and not keep_bucket
+                and t_reason != "user-touched"
+                and not (allow_soft and t_reason in _SOFT_PAGE_GUARDS)
+            )
+            protected = False if force else (other_guard or keep_held or touch_held)
+            selected = _matches_selector(row) if has_selector else True
+            if has_selector:
+                eligible = selected and ((orphan or status == "idle") if stale else True)
+            elif orphans_only:
+                eligible = orphan and row["orphan_due"]
+            else:
+                eligible = orphan or status == "idle"
             reapable = eligible and not protected
+            if eligible:
+                matched_rows.append(row)
             if reapable:
                 counts["reapable"] += 1
                 plan.append(row)
-            tabs_out.append(
-                {
-                    "profileId": profile,
-                    "tabId": int(t["tabId"]),
-                    "windowId": t.get("windowId"),
-                    "groupId": t.get("groupId"),
-                    "groupTitle": t.get("groupTitle") or "",
-                    "url": sanitize_url(t.get("url")),
-                    "status": status,
-                    "idleSec": row["idle_sec"],
-                    "ownerPid": row.get("owner_pid") or 0,
-                    "ownerAlive": row.get("owner_alive"),
-                    "session": row.get("session_id") or "",
-                    "parentTabId": row.get("parent_tab_id") or 0,
-                    "keep": keep_held,
-                    "keepState": row["keep_state"],
-                    "keepExpiresAt": int(float(row.get("keep_expires_at") or 0)),
-                    "userTouched": bool(row.get("user_touched")),
-                    "touchKind": row.get("touch_kind") or "",
-                    "userTouchedAt": row.get("user_touched_at") or 0,
-                    "protectedReason": t.get("reason") if t.get("bucket") == "C" and protected else "",
-                    "reapable": reapable,
-                }
-            )
-        stale = counts["idle"] + counts["orphaned"]
+            tab_entry: dict[str, Any] = {
+                "profileId": profile,
+                "tabId": int(t["tabId"]),
+                "windowId": t.get("windowId"),
+                "groupId": t.get("groupId"),
+                "groupTitle": t.get("groupTitle") or "",
+                "url": sanitize_url(t.get("url")),
+                "status": status,
+                "idleSec": row["idle_sec"],
+                "ownerPid": row.get("owner_pid") or 0,
+                "ownerAlive": row.get("owner_alive"),
+                "session": row.get("session_id") or "",
+                "parentTabId": row.get("parent_tab_id") or 0,
+                "keep": keep_held,
+                "keepState": row["keep_state"],
+                "keepExpiresAt": int(float(row.get("keep_expires_at") or 0)),
+                "userTouched": bool(row.get("user_touched")),
+                "touchKind": row.get("touch_kind") or "",
+                "userTouchedAt": row.get("user_touched_at") or 0,
+                "protectedReason": (
+                    t_reason
+                    if t.get("bucket") == "C" and protected
+                    else ("user-touched" if touch_held and protected else ("keep" if keep_held and protected else ""))
+                ),
+                "reapable": reapable,
+            }
+            if row.get("orca_item"):
+                tab_entry["orcaItem"] = int(row["orca_item"])
+            if row.get("orca_session_id"):
+                tab_entry["orcaSession"] = str(row["orca_session_id"])
+            if row.get("orca_dispatch_id"):
+                tab_entry["orcaDispatch"] = str(row["orca_dispatch_id"])
+            if row.get("orca_card_status"):
+                tab_entry["orcaCardStatus"] = str(row["orca_card_status"])
+            tabs_out.append(tab_entry)
+        stale_count = counts["idle"] + counts["orphaned"]
         out: dict[str, Any] = {
             "counts": {**counts, "windows": len(windows), "groups": len(groups)},
-            "idleOrOrphanedPct": round(100.0 * stale / counts["agent"], 1) if counts["agent"] else 0.0,
+            "idleOrOrphanedPct": round(100.0 * stale_count / counts["agent"], 1) if counts["agent"] else 0.0,
             "idleTtlSec": int(idle_sec),
             "ledgerPath": str(ledger.path),
             "tabs": tabs_out,
         }
-        if cleanup:
-            res = self.reap_agent_tabs(plan, reason="manual-cleanup", dry_run=dry_run)
-            out["dryRun"] = bool(dry_run)
-            out["reaped"] = [
-                {"profileId": r.get("profileId") or "", "tabId": r.get("tabId"), "url": sanitize_url(r.get("url"))}
-                for r in res["reapedTabs"]
-            ]
-            skipped = [{"profileId": t["profileId"], "tabId": t["tabId"], "reason": t["protectedReason"]}
-                       for t in tabs_out if t["protectedReason"]]
-            out.update(_skip_summary(skipped + res["skipped"]))
+        if acting:
+            reason = (
+                f"orca-item-{item_num}"
+                if item_num is not None
+                else (f"orca-session-{session_filter}" if session_filter is not None else "manual-cleanup")
+            )
+            if force and plan:
+                if dry_run:
+                    live_url = {tab_key(t.get("profileId") or "", t["tabId"]): t.get("url") for t in live}
+                    out["dryRun"] = True
+                    out["reaped"] = [
+                        {
+                            "profileId": r.get("profile_id") or "",
+                            "tabId": int(r["tab_id"]),
+                            "url": sanitize_url(live_url.get(tab_key(r.get("profile_id") or "", r["tab_id"]), r.get("url_origin"))),
+                        }
+                        for r in plan
+                    ]
+                    out.update(_skip_summary([]))
+                else:
+                    live_url = {tab_key(t.get("profileId") or "", t["tabId"]): t.get("url") for t in live}
+                    raw_close = json.loads(
+                        self.close_agent_tabs(
+                            only_chrome_ids={int(r["tab_id"]) for r in plan},
+                            force=True,
+                            as_json=True,
+                        )
+                    )
+                    skipped_ids = {int(s["tabId"]) for s in raw_close.get("skipped") or [] if s.get("tabId") is not None}
+                    out["dryRun"] = False
+                    out["reaped"] = [
+                        {
+                            "profileId": r.get("profile_id") or "",
+                            "tabId": int(r["tab_id"]),
+                            "url": sanitize_url(live_url.get(tab_key(r.get("profile_id") or "", r["tab_id"]), r.get("url_origin"))),
+                        }
+                        for r in plan
+                        if int(r["tab_id"]) not in skipped_ids
+                    ]
+                    out.update(_skip_summary(list(raw_close.get("skipped") or [])))
+            else:
+                allow_protected = has_selector or any(r["status"] == "orphan-orca-card-closed" for r in plan)
+                res = self.reap_agent_tabs(plan, reason=reason, dry_run=dry_run, allow_protected_pages=allow_protected)
+                out["dryRun"] = bool(dry_run)
+                out["reaped"] = [
+                    {"profileId": r.get("profileId") or "", "tabId": r.get("tabId"), "url": sanitize_url(r.get("url"))}
+                    for r in res["reapedTabs"]
+                ]
+                eligible_keys = {tab_key(r["profile_id"], r["tab_id"]) for r in matched_rows}
+                skipped = [
+                    {"profileId": t["profileId"], "tabId": t["tabId"], "reason": t["protectedReason"]}
+                    for t in tabs_out
+                    if t["protectedReason"] and (not has_selector or tab_key(t["profileId"], t["tabId"]) in eligible_keys)
+                ]
+                out.update(_skip_summary(skipped + res["skipped"]))
         return out
 
     def _list_stale_tabs_inner(

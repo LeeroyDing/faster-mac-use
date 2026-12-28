@@ -472,7 +472,14 @@ def execute_via_daemon(
         if capability == "formTargets":
             return "Error: Runtime lacks form target binding. Update and restart when idle."
         return "Error: [WAIT_FAILED] Runtime lacks condition waits. Update and restart when idle."
-    payload = (json.dumps(req) + "\n").encode("utf-8")
+    wire_req = req
+    if "_orca" not in req and not req.get("shutdown_daemon"):
+        from fmu.orca_context import collect_orca_env
+
+        orca_env = collect_orca_env()
+        if orca_env:
+            wire_req = {**req, "_orca": orca_env}
+    payload = (json.dumps(wire_req) + "\n").encode("utf-8")
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     connected_to_daemon = False
     try:
@@ -526,7 +533,7 @@ def execute_via_daemon(
         rt = FasterMacUseRuntime()
         rt._is_mcp_stdio = False
         try:
-            return rt.execute(req)
+            return rt.execute(wire_req)
         finally:
             rt.shutdown()
     finally:
@@ -737,8 +744,10 @@ Browser & Chrome
   fmu autofill-plan ...   Extract 1-turn Agent Autofill field metadata, @uid locators, OTP handoff & confirmation gate (--url|--tab|--snapshot|--html)
   fmu tabs status [--json]
                           Count human vs FMU-opened tabs and list idle/orphaned agent tabs
-  fmu tabs cleanup [--dry-run] [--idle-minutes N] [--orphans-only] [--json]
-                          Close idle/orphaned FMU-opened tabs only (human tabs are never touched)
+  fmu tabs cleanup [--dry-run] [--idle-minutes N] [--orphans-only] [--item N] [--session ID] [--stale] [--force] [--json]
+                          Close idle/orphaned/closed-card FMU-opened tabs only (human tabs are never touched)
+  fmu tabs close [--item N] [--session ID] [--stale] [--dry-run] [--force] [--json]
+                          Immediately close FMU-opened tabs for an Orca item, session, or stale pool
   fmu --cleanup-tabs [--dry-run] [--force]
                           Sweep safe stale/idle agent tabs (or inspect classification with --dry-run)
   fmu --reopen-tab [idx]  Reopen a recently auto-reaped agent tab (default: most recent)
@@ -2053,12 +2062,19 @@ def _dispatch_cli(bin_path: Path | None, *, help_requested: bool) -> int:
         import argparse
 
         tabs_parser = argparse.ArgumentParser(prog="fmu tabs")
-        tabs_parser.add_argument("op", choices=("status", "cleanup"), nargs="?", default="status")
+        tabs_parser.add_argument("op", choices=("status", "cleanup", "close"), nargs="?", default="status")
         tabs_parser.add_argument("--json", action="store_true")
         tabs_parser.add_argument("--dry-run", "-n", action="store_true")
         tabs_parser.add_argument("--idle-minutes", type=float)
         tabs_parser.add_argument("--orphans-only", action="store_true")
+        tabs_parser.add_argument("--item", type=int, help="Orca item number")
+        tabs_parser.add_argument("--session", type=str, help="Orca session, dispatch, or FMU agent session ID")
+        tabs_parser.add_argument("--stale", action="store_true", help="Target stale/idle/orphaned FMU tabs")
+        tabs_parser.add_argument("--force", action="store_true", help="Also close keep/user-touched FMU tabs (never human tabs)")
         tabs_args = tabs_parser.parse_args(sys.argv[2:])
+        if tabs_args.op == "close" and tabs_args.item is None and not tabs_args.session and not tabs_args.stale:
+            sys.stderr.write("Error: `fmu tabs close` requires at least one of --item <N>, --session <ID>, or --stale.\n")
+            return 2
         tabs_spec: dict[str, object] = {
             "op": tabs_args.op,
             "dryRun": tabs_args.dry_run,
@@ -2067,6 +2083,14 @@ def _dispatch_cli(bin_path: Path | None, *, help_requested: bool) -> int:
         }
         if tabs_args.idle_minutes is not None:
             tabs_spec["idleMinutes"] = tabs_args.idle_minutes
+        if tabs_args.item is not None:
+            tabs_spec["item"] = tabs_args.item
+        if tabs_args.session:
+            tabs_spec["session"] = tabs_args.session
+        if tabs_args.stale:
+            tabs_spec["stale"] = True
+        if tabs_args.force:
+            tabs_spec["force"] = True
         req = {"agentTabs": tabs_spec}
     elif len(sys.argv) >= 2 and sys.argv[1] in ("--reopen-tab", "reopen-tab"):
         idx = int(sys.argv[2]) if len(sys.argv) >= 3 and sys.argv[2].isdigit() else 0

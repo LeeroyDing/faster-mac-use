@@ -4320,8 +4320,9 @@ def format_agent_tabs_report(report: dict[str, Any]) -> str:
         flags = " ".join(
             f for f, on in (("keep", t["keep"]), ("touched", t["userTouched"]), ("reapable", t["reapable"])) if on
         )
+        item_tag = f" item={t['orcaItem']}" if t.get("orcaItem") else ""
         lines.append(
-            f'@tab id={t["tabId"]} win={t["windowId"]} group="{t["groupTitle"]}" status={t["status"]} '
+            f'@tab id={t["tabId"]} win={t["windowId"]} group="{t["groupTitle"]}" status={t["status"]}{item_tag} '
             f'idle={t["idleSec"]}s owner_pid={t["ownerPid"]} alive={t["ownerAlive"]} '
             f'{t["url"]}' + (f" protected={t['protectedReason']}" if t["protectedReason"] else "") + (f" [{flags}]" if flags else "")
         )
@@ -5316,6 +5317,8 @@ class FasterMacUseRuntime:
 
     def execute_for_client(self, req: dict[str, Any], ident: CallerIdentity | None) -> str:
         """Daemon entry: give each harness session its own agent namespace, tab group, and color."""
+        from fmu.orca_context import resolve_orca_context
+        from fmu.request import orca_context_var
         from fmu.tab_ledger import TabLedger
 
         control = ("bridgeStatus", "listTabs", "agentTabs", "agentSessions", "closeAgentTabs", "closeMyTabs",
@@ -5332,10 +5335,17 @@ class FasterMacUseRuntime:
             TabLedger().end_host(ident.host_pid, ident.host_start)
             self._seen_hosts.discard((ident.host_pid, ident.host_start))
             return f"# fmu session end recorded host={ident.harness}:{ident.host_pid}"
+        orca_ctx = resolve_orca_context(req)
+        orca_tok = orca_context_var.set(orca_ctx)
         if ident is None:
-            return self.execute(req)
+            try:
+                return self.execute(req)
+            finally:
+                orca_context_var.reset(orca_tok)
         clients = self.browser.clients
         client = clients.client_for(ident, reserved=lambda: TabLedger().reserved_labels(ident.owner), begin_request=True)
+        if orca_ctx:
+            client.orca_context = orca_ctx
         try:
             host_key = (ident.host_pid, ident.host_start)
             if host_key not in self._seen_hosts:
@@ -5349,6 +5359,7 @@ class FasterMacUseRuntime:
             finally:
                 reset_telemetry_context(prev_ctx)
         finally:
+            orca_context_var.reset(orca_tok)
             clients.finish_request(client)
 
     def _prune_closed_tab_handles(self) -> None:
@@ -5462,6 +5473,16 @@ class FasterMacUseRuntime:
         if getattr(self, "_is_mcp_stdio", False):
             return execute_via_daemon(req, Path(__file__).resolve().parent / "cli.py")
 
+        from fmu.orca_context import resolve_orca_context
+        from fmu.request import orca_context_var
+
+        if orca_context_var.get() is None and any(k in req for k in ("_orca", "orcaItem", "orca_item", "orcaSession", "orca_session", "orcaDispatch", "orca_dispatch")):
+            tok = orca_context_var.set(resolve_orca_context(req))
+            try:
+                return self.execute(req)
+            finally:
+                orca_context_var.reset(tok)
+
         from fmu.request import visual_request
 
         visual = visual_request(req)
@@ -5526,11 +5547,18 @@ class FasterMacUseRuntime:
 
         if req.get("agentTabs") not in (None, False):
             spec = req["agentTabs"] if isinstance(req["agentTabs"], dict) else {}
+            op = str(spec.get("op") or "status").lower()
+            raw_item = spec.get("item") if spec.get("item") is not None else spec.get("orcaItem")
             report = self.browser.agent_tabs_report(
-                cleanup=str(spec.get("op") or "status") == "cleanup",
+                cleanup=op == "cleanup",
+                close=op == "close",
                 dry_run=bool(spec.get("dryRun")),
                 idle_minutes=float(spec["idleMinutes"]) if spec.get("idleMinutes") is not None else None,
                 orphans_only=bool(spec.get("orphansOnly")),
+                item=int(raw_item) if raw_item is not None else None,
+                session=str(spec.get("session") or spec.get("orcaSession") or "").strip() or None,
+                stale=bool(spec.get("stale")),
+                force=bool(spec.get("force")),
             )
             if str(spec.get("format") or "text").lower() == "json":
                 return json.dumps(report, ensure_ascii=False)

@@ -28,6 +28,7 @@ DEFAULT_TAB_CLEANUP_POLICY: dict[str, Any] = {
     "sessionIdleSec": 1800,
     "orphanGraceSec": 120,
     "sessionEndGraceSec": 30,
+    "orcaCardCloseGraceSec": 15,
     "keepTtlSec": 2700,
 }
 
