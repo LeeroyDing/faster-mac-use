@@ -563,13 +563,27 @@ class BrowserEngine:
                         if s.is_extension and getattr(s._raw_page, "chrome_tab_id", None) == chrome_tid:
                             page_u = str(s.last_url or "")
                             break
-                self.auto_headlessifier.on_json_endpoint_hint(
-                    u,
-                    method=str(msg.get("method") or "GET"),
-                    status=int(msg.get("status") or 200),
-                    mime_type=str(msg.get("mimeType") or "application/json"),
-                    page_url=page_u,
-                )
+                verb = str(msg.get("method") or "GET").upper()
+                if msg.get("requestBody") is not None or verb == "POST":
+                    self.auto_headlessifier.record_exchange(
+                        {
+                            "url": u,
+                            "method": verb,
+                            "status": int(msg.get("status") or 200),
+                            "mime_type": str(msg.get("mimeType") or "application/json"),
+                            "request_body": msg.get("requestBody"),
+                            "response_json": msg.get("responseJson"),
+                        },
+                        page_url=page_u,
+                    )
+                else:
+                    self.auto_headlessifier.on_json_endpoint_hint(
+                        u,
+                        method=verb,
+                        status=int(msg.get("status") or 200),
+                        mime_type=str(msg.get("mimeType") or "application/json"),
+                        page_url=page_u,
+                    )
             return
         if mtype == "networkCapture":
             chrome_tid = msg.get("tabId")
@@ -4815,6 +4829,7 @@ class BrowserEngine:
                     "maxEvents": int(spec.get("maxEvents") or 150),
                     "maxBodyChars": int(spec.get("maxBodyChars") or 524288),
                     "includeBodies": bool(spec.get("includeBodies", True)),
+                    "readGuard": bool(spec.get("readGuard", False)),
                 },
                 timeout=10.0,
             )

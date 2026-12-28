@@ -815,6 +815,8 @@ def _should_emit_tty_update_notice(argv: list[str]) -> bool:
         "--bench",
         "site",
         "--site",
+        "recipe",
+        "--recipe",
         "opencli",
         "--opencli",
         "headlessify",
@@ -1176,6 +1178,11 @@ def _run_site_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
         "  fmu site delete <site>\n"
         "  fmu site mcp [--sites SITE ...]\n"
         "  fmu site heal <site> [action] [--json]\n"
+        "  fmu site revert <site> [action] [--json]\n"
+        "  fmu site auth status [--full] [--json] | refresh [--force] [--json]\n"
+        "  fmu site client <site> [--lang py|ts] [-o file]\n"
+        "  fmu site serve [--host 127.0.0.1] [--port 8788] [--sites SITE ...]\n"
+        "  fmu recipe draft <session-log> [--name NAME] [--json]\n"
         "  fmu bench <site> [action] [--arg NAME VALUE ...] [--runs 3] [--json] [--markdown] [--svg out.svg]\n"
     )
     if not argv or argv[0] in ("-h", "--help", "help"):
@@ -1265,13 +1272,26 @@ def _run_site_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
         parser.add_argument("url")
         parser.add_argument("--name", default=None)
         parser.add_argument("--from-har", dest="from_har", default=None)
+        parser.add_argument("--diff-runs", dest="diff_runs", default=None)
         parser.add_argument("--json", action="store_true", dest="json_output")
         args = parser.parse_args(rest)
         from fmu.headlessify import execute_http_tier1, save_adapter
-        from fmu.site_compiler import compile_har, compile_samples
+        from fmu.site_compiler import compile_differential, compile_har, compile_samples
 
         observations = {}
-        if args.from_har:
+        if args.diff_runs:
+            spec = json.loads(Path(args.diff_runs).expanduser().read_text(encoding="utf-8"))
+            adapter = compile_differential(
+                (spec["run1"]["event"], spec["run1"]["args"]),
+                (spec["run2"]["event"], spec["run2"]["args"]),
+                holdout_args=spec.get("holdout"),
+                execute_fn=(lambda m, u, h, b: execute_http_tier1(u, method=m, headers=h, body=b)) if spec.get("holdout") else None,
+                name=args.name,
+            )
+            compiled = {adapter["domain"]: adapter}
+            for act_name in adapter["actions"]:
+                observations[adapter["domain"], act_name] = {"ms": 0, "est_tokens": 1}
+        elif args.from_har:
             compiled = compile_har(args.from_har, name=args.name, observations=observations)
         else:
             # Fast zero-tab path when URL is already a direct JSON endpoint (T1 HTTP -> T2 MV3 bgFetch).
@@ -1410,6 +1430,91 @@ def _run_site_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
             return 1
         sys.stdout.write(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
         return 0 if result.get("ok") else 1
+
+    if sub == "revert":
+        from fmu.site_heal import revert_heal
+
+        if not rest or rest[0] in ("-h", "--help"):
+            sys.stdout.write("Usage: fmu site revert <site> [action] [--json]\n")
+            return 0 if rest else 2
+        site_arg = rest[0]
+        action_arg = next((t for t in rest[1:] if not t.startswith("--")), None)
+        res = revert_heal(site_arg, action_arg)
+        sys.stdout.write(json.dumps(res, ensure_ascii=False, indent=2) + "\n")
+        return 0 if res.get("ok") else 1
+
+    if sub == "auth":
+        from fmu.site_auth import auth_refresh, auth_status
+
+        if not rest or rest[0] in ("-h", "--help"):
+            sys.stdout.write("Usage: fmu site auth status [--full] [--json] | refresh [--force] [--json]\n")
+            return 0 if rest else 2
+        auth_sub = rest[0]
+        auth_rest = rest[1:]
+        sites_filter = [t for t in auth_rest if not t.startswith("--")] or None
+        if auth_sub == "status":
+            rows = auth_status(sites_filter, full="--full" in auth_rest)
+            sys.stdout.write(json.dumps(rows, ensure_ascii=False, indent=2) + "\n")
+            return 0
+        if auth_sub == "refresh":
+            res = auth_refresh(sites_filter, force="--force" in auth_rest)
+            sys.stdout.write(json.dumps(res, ensure_ascii=False, indent=2) + "\n")
+            return 0 if res.get("ok") else 1
+        sys.stderr.write("Usage: fmu site auth status [--full] [--json] | refresh [--force] [--json]\n")
+        return 2
+
+    if sub == "client":
+        from fmu.headlessify import load_adapter
+        from fmu.site_codegen import generate_python_client, generate_typescript_client
+
+        if not rest or rest[0] in ("-h", "--help"):
+            sys.stdout.write("Usage: fmu site client <site> [--lang py|ts] [-o file]\n")
+            return 0 if rest else 2
+        site_arg = rest[0]
+        lang = "py"
+        if "--lang" in rest and rest.index("--lang") + 1 < len(rest):
+            lang = rest[rest.index("--lang") + 1].lower()
+        out_file = rest[rest.index("-o") + 1] if ("-o" in rest and rest.index("-o") + 1 < len(rest)) else None
+        adapter = load_adapter(site_arg)
+        if not adapter:
+            sys.stderr.write(f"Error: No site adapter found for '{site_arg}'\n")
+            return 1
+        try:
+            code = generate_typescript_client(adapter) if lang in ("ts", "typescript") else generate_python_client(adapter)
+        except ValueError as exc:
+            sys.stderr.write(f"Error: {exc}\n")
+            return 1
+        if out_file:
+            Path(out_file).expanduser().write_text(code, encoding="utf-8")
+            sys.stdout.write(f'# fmu-site client generated lang={lang} out="{out_file}"\n')
+        else:
+            sys.stdout.write(code)
+        return 0
+
+    if sub == "serve":
+        from fmu.site_serve import create_site_http_server
+
+        if any(item in ("-h", "--help") for item in rest):
+            sys.stdout.write("Usage: fmu site serve [--host 127.0.0.1] [--port 8788] [--sites SITE ...]\n")
+            return 0
+        host = rest[rest.index("--host") + 1] if ("--host" in rest and rest.index("--host") + 1 < len(rest)) else "127.0.0.1"
+        port = int(rest[rest.index("--port") + 1]) if ("--port" in rest and rest.index("--port") + 1 < len(rest)) else 8788
+        selected: list[str] = []
+        if "--sites" in rest:
+            idx = rest.index("--sites") + 1
+            while idx < len(rest) and not rest[idx].startswith("--"):
+                selected.extend(x for x in rest[idx].split(",") if x)
+                idx += 1
+        server = create_site_http_server(host, port, sites=selected or None)
+        sys.stdout.write(f"# fmu-site serve listening on http://{host}:{server.server_address[1]} (OpenAPI: /openapi.json, MCP: /mcp)\n")
+        sys.stdout.flush()
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            server.server_close()
+        return 0
 
     if sub == "delete":
         from fmu.headlessify import delete_adapter
@@ -1956,6 +2061,21 @@ def _dispatch_cli(bin_path: Path | None, *, help_requested: bool) -> int:
         if help_requested and sys.argv[2:3] in (["heal"], ["mcp"], ["search"], ["install"], ["share"]):
             args = [sys.argv[2], "--help"]
         return _run_site_cli(args, bin_path=bin_path)
+    if command in ("recipe", "--recipe"):
+        from fmu.site_codegen import draft_recipe_from_file
+
+        if not args or args[0] in ("-h", "--help") or args[0] != "draft" or len(args) < 2:
+            sys.stdout.write("Usage: fmu recipe draft <session-log> [--name NAME] [--json]\n")
+            return 0 if (args and args[0] in ("-h", "--help")) else 2
+        log_file = args[1]
+        r_name = args[args.index("--name") + 1] if ("--name" in args and args.index("--name") + 1 < len(args)) else None
+        try:
+            recipe = draft_recipe_from_file(log_file, name=r_name)
+        except (OSError, ValueError) as exc:
+            sys.stderr.write(f"Error: {exc}\n")
+            return 1
+        sys.stdout.write(json.dumps(recipe, ensure_ascii=False, indent=2) + "\n")
+        return 0
     if command in ("opencli", "--opencli"):
         return _run_opencli_cli(args, bin_path=bin_path)
     if command in ("headlessify", "--headlessify"):

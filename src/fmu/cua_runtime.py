@@ -5256,6 +5256,7 @@ class FasterMacUseRuntime:
         if op == "heal":
             from fmu.site_compiler import heal_site
             from fmu.site_browser import login
+            from fmu import site_heal
 
             site_arg = str(spec.get("domain") or spec.get("site") or "").strip()
             action_arg = str(spec.get("action") or "").strip() or None
@@ -5270,11 +5271,44 @@ class FasterMacUseRuntime:
                 def relogin(endpoint: str) -> bool:
                     return login(login_cua, endpoint, login_url, service)
 
+            def rerecord():
+                if not adapter:
+                    return {}
+                dom_h = str(adapter.get("domain") or site_arg)
+                target_action = action_arg or next(
+                    (k for k, v in (adapter.get("actions") or {}).items() if isinstance(v, dict) and v.get("side_effect", "read") == "read"),
+                    None,
+                )
+                if not target_action:
+                    return {}
+
+                def _chrome_capture(target_url: str, capture_opts: dict[str, Any]) -> list[dict[str, Any]]:
+                    agent_s = self._get_agent_session("default")
+                    tab = agent_s.cua.createBrowserTab("chrome", "about:blank", {"sessionLabel": "Agent", "ephemeral": True})
+                    try:
+                        self.browser.start_network_capture(tab.tab_id, capture_opts)
+                        tab.goto(target_url).diff()
+                        stopped = self.browser.stop_network_capture(tab.tab_id)
+                        return list(stopped.get("records") or [])
+                    finally:
+                        tab.close()
+
+                recap = site_heal.recapture_site_action(adapter, target_action, capture_fn=_chrome_capture)
+                if recap.get("became_write"):
+                    return recap
+                if recap.get("ok") and isinstance(recap.get("action"), dict):
+                    return {dom_h: {"actions": {target_action: recap["action"]}}}
+                return {}
+
             res = heal_site(
                 site_arg,
                 action_arg,
                 args=heal_args,
                 relogin=relogin,
+                rerecord=rerecord,
+                rescan_fetch_fn=lambda u: execute_http_tier1(u, method="GET", timeout_s=10.0),
+                enforce_cooldown=not bool(spec.get("force")),
+                force=bool(spec.get("force")),
                 bg_fetch_fn=self.browser.bg_fetch,
                 tab_fetch_fn=self._lazy_site_tab_fetch,
             )
