@@ -110,6 +110,12 @@ from fmu.browser_session import (
     _append_uid_boxes,
 )
 
+_RPC_OR_IO_ERRORS: tuple[type[BaseException], ...] = (
+    (OSError, RuntimeError, TimeoutError, ValueError, _PlaywrightError)
+    if _PlaywrightError is not None
+    else (OSError, RuntimeError, TimeoutError, ValueError)
+)
+
 
 def headless_executable() -> str | None:
     headless_shells = sorted(
@@ -169,7 +175,7 @@ def _upload_files(sess: BrowserTabSession, uid: str, files: Any) -> None:
         }""", [Path(path).name for path in paths])
         if not accepted:
             raise RuntimeError("File input rejected the upload")
-    except Exception as exc:
+    except _RPC_OR_IO_ERRORS as exc:
         raise RuntimeError(f"File operation failed: {exc}") from exc
 
 
@@ -650,7 +656,7 @@ class BrowserEngine:
             parsed = urlparse(raw)
             host = (parsed.hostname or "global").lower()
             return re.sub(r"[^a-z0-9._-]", "_", host) or "global"
-        except Exception:
+        except ValueError:
             return "global"
 
     @staticmethod
@@ -733,7 +739,7 @@ class BrowserEngine:
         if macro_file.is_file():
             try:
                 existing = json.loads(macro_file.read_text(encoding="utf-8"))
-            except Exception:
+            except (OSError, json.JSONDecodeError, ValueError):
                 existing = {}
         entry = {
             "name": clean_name,
@@ -837,7 +843,7 @@ class BrowserEngine:
                 )
                 if isinstance(fetched, list) and fetched:
                     canvases = fetched
-            except Exception:
+            except _RPC_OR_IO_ERRORS:
                 if canvases is None:
                     canvases = []
         if not canvases or not isinstance(canvases, list):
@@ -852,7 +858,7 @@ class BrowserEngine:
             if data_url.startswith("data:image/png;base64,"):
                 try:
                     png_bytes = base64.b64decode(data_url.split(",", 1)[1])
-                except Exception:
+                except ValueError:
                     png_bytes = b""
             if not png_bytes:
                 continue
@@ -1554,7 +1560,7 @@ class BrowserEngine:
                     sess._prefetched_batch_error = ext_res["batchError"]
                 sess.ensure_runtime()
                 return sess
-            except Exception as exc:
+            except _RPC_OR_IO_ERRORS as exc:
                 if (
                     str(exc).startswith(("Tab reuse interrupted", CREATE_OUTCOME_UNKNOWN))
                     or USER_STOPPED_ERROR in str(exc) or is_user_stopped() or must_use_ext
@@ -1713,7 +1719,7 @@ class BrowserEngine:
 
         try:
             ext_res = self._ext_bridge.call_rpc("getTab", rpc_params, timeout=4.0)
-        except Exception:
+        except _RPC_OR_IO_ERRORS:
             if chrome_tab_id is not None:
                 raise
             return None
@@ -1814,7 +1820,7 @@ class BrowserEngine:
                         timeout=2.0,
                         check_stopped=False,
                     )
-                except Exception as exc:
+                except _RPC_OR_IO_ERRORS as exc:
                     if "Unknown extension RPC method" in str(exc):
                         try:
                             info = sess._raw_page._rpc(
@@ -1853,7 +1859,7 @@ class BrowserEngine:
                     u_now = str(getattr(sess._raw_page, "url", "") or "")
                     try:
                         t_now = str(sess._raw_page.title() or "")
-                    except Exception:
+                    except _RPC_OR_IO_ERRORS:
                         t_now = str(sess.last_title or "")
                     return u_now, t_now
 
@@ -3266,7 +3272,7 @@ class BrowserEngine:
                     if has_val:
                         eval_outs.append(val if isinstance(val, str) else json.dumps(val, ensure_ascii=False))
                     raw_vals.append(val if has_val else None)
-                except Exception as exc:
+                except _RPC_OR_IO_ERRORS as exc:
                     if esc.get("guarded") or esc.get("macroDocument"):
                         raise RuntimeError(f"[WAIT_FAILED] guarded eval interrupted: {exc}") from exc
                     step_no = esc.get("step", 1)
@@ -3588,7 +3594,7 @@ class BrowserEngine:
     def _captcha_vision_stage(self, sess: BrowserTabSession, cap: dict[str, Any], deadline: float) -> dict[str, Any]:
         try:
             vis = self._captcha_vision_solve(sess, cap, deadline - 5)
-        except Exception as vis_exc:
+        except _RPC_OR_IO_ERRORS as vis_exc:
             return {"solved": False, "method": "local-vision", "detail": f"vision error: {str(vis_exc)[:160]}"}
         return {
             "solved": bool(vis.get("solved")),
@@ -3674,7 +3680,7 @@ class BrowserEngine:
                                 break
                         else:
                             challenge_open_since = 0.0
-                except Exception as click_exc:
+                except _RPC_OR_IO_ERRORS as click_exc:
                     out["detail"] = f"click error: {str(click_exc)[:180]}"
 
 
@@ -3841,7 +3847,7 @@ class BrowserEngine:
                     p = {**p, "strictCsp": True}
             try:
                 out = evaluate_page(sess._raw_page, "req => window.__fmu.executeBatch(req)", p)
-            except Exception as inner_exc:
+            except _RPC_OR_IO_ERRORS as inner_exc:
                 if form_target:
                     raise RuntimeError(f"Form batch failed: {inner_exc}") from inner_exc
                 if guarded:
@@ -3887,7 +3893,7 @@ class BrowserEngine:
             for _cont in range(4):
                 try:
                     res = _invoke(cur_payload)
-                except Exception as exc:
+                except _RPC_OR_IO_ERRORS as exc:
                     if guarded or _cont > 0 or not _is_navigation_error(exc) or sess._raw_page.is_closed():
                         raise
                     time.sleep(0.08)
@@ -3964,7 +3970,7 @@ class BrowserEngine:
             slice_payload["virtualTools"] = self.get_macros_for_url(sess.last_url)
             try:
                 res = _invoke(slice_payload)
-            except Exception as exc:
+            except _RPC_OR_IO_ERRORS as exc:
                 if guarded or not _is_navigation_error(exc) or sess._raw_page.is_closed():
                     raise
                 self._settle_playwright_navigation(sess, prev_url, tab_id)
@@ -4034,7 +4040,7 @@ class BrowserEngine:
                             self._dispatch_cdp_mouse_click(sess, float(cdp_click["x"]), float(cdp_click["y"]))
                     elif isinstance(cdp_input, dict):
                         self._dispatch_cdp_input(sess, cdp_input)
-                except Exception as click_exc:
+                except _RPC_OR_IO_ERRORS as click_exc:
                     if form_batch:
                         raise RuntimeError(f"Form step {step_offset} ({action_label}) failed: {click_exc}") from click_exc
                     if guarded or not _is_navigation_error(click_exc):
@@ -4296,7 +4302,7 @@ class BrowserEngine:
                             ev_rec["truncated_eval"] = True
                         record_perf_event(ev_rec)
                         return out_val
-                    except Exception as csp_exc:
+                    except _RPC_OR_IO_ERRORS as csp_exc:
                         record_perf_event(
                             {
                                 "surface": "web",
@@ -4397,7 +4403,7 @@ class BrowserEngine:
         def _run() -> Any:
             try:
                 return _run_once(False)
-            except Exception as exc:
+            except _RPC_OR_IO_ERRORS as exc:
                 if guarded:
                     raise
                 msg = str(exc)
@@ -4517,7 +4523,7 @@ class BrowserEngine:
         try:
             res = bridge.call_rpc("bgFetch", spec, timeout=timeout_s)
             return res if isinstance(res, dict) else {"ok": False, "status": 0, "url": str(url), "error": "invalid bgFetch response"}
-        except Exception as exc:
+        except _RPC_OR_IO_ERRORS as exc:
             return {"ok": False, "status": 0, "url": str(url), "error": f"{type(exc).__name__}: {exc}"}
 
     def _find_session_for_tab_or_domain(self, tab_or_domain: str) -> BrowserTabSession | None:
@@ -4596,7 +4602,7 @@ class BrowserEngine:
                 max_chars=0,
             )
             return res if isinstance(res, dict) else {"ok": False, "status": 0, "url": str(url), "error": "non-object tabFetch result"}
-        except Exception as exc:
+        except _RPC_OR_IO_ERRORS as exc:
             return {"ok": False, "status": 0, "url": str(url), "error": f"{type(exc).__name__}: {exc}"}
 
     def start_network_capture(self, tab_id: str, opts: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -4903,7 +4909,7 @@ class BrowserEngine:
         try:
             with _tab_request(self) as recycled:
                 return self._execute_batch_inner(req)
-        except Exception as exc:
+        except _RPC_OR_IO_ERRORS as exc:
             msg = str(exc)
             if USER_STOPPED_ERROR in msg or is_user_stopped():
                 return USER_STOPPED_ERROR
@@ -6066,7 +6072,7 @@ class BrowserEngine:
                             )
                         elif b_op == "clearerrors":
                             sess.clear_diagnostics()
-                    except Exception as host_exc:
+                    except _RPC_OR_IO_ERRORS as host_exc:
                         if macro_document:
                             raise RuntimeError(f"[WAIT_FAILED] guarded macro interrupted: {host_exc}") from host_exc
                         combined_errors.append(f"step {b_idx + 1} ({b_op}): {host_exc}")
@@ -6307,7 +6313,7 @@ class BrowserEngine:
                         ephemeral=False,
                         keep_ttl_sec=int(get_tab_cleanup_policy()["keepTtlSec"]),
                     )
-                except Exception:
+                except _RPC_OR_IO_ERRORS:
                     sess.keep = True
                     sess.keep_reason = cap_reason
                     sess.ephemeral = False
