@@ -26,6 +26,7 @@ os.environ.update(
     FMU_AX_SOCK=str(ax_sock),
     FMU_RUNTIME_SOCK=str(home / "runtime.sock"),
     FMU_STOP_FILE=str(home / "stop.json"),
+    FMU_PREVIEW_WATCHING_FILE=str(home / "watching"),
     FMU_LOG_DIR=str(home / "logs"),
     FMU_TAB_LEDGER=str(home / "agent-tabs.json"),
     FMU_CLOSED_TABS_LOG=str(home / "closed_tabs.jsonl"),

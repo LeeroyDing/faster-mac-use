@@ -320,6 +320,9 @@ def execute_via_daemon(
     )
     is_control = (not has_action_payload) and (
         "liveView" in req
+        or "livePreview" in req
+        or "popover" in req
+        or "selectSession" in req
         or "menuAction" in req
         or "menuOutline" in req
         or req.get("listTabs") not in (None, False)
@@ -360,6 +363,12 @@ def execute_via_daemon(
         return highlight_target_window()
     if "liveView" in req:
         return MacNativeEngine().execute({"liveView": bool(req["liveView"])})
+    if "livePreview" in req:
+        return MacNativeEngine().execute({"livePreview": bool(req["livePreview"])})
+    if "popover" in req:
+        return MacNativeEngine().execute({"popover": bool(req["popover"])})
+    if "selectSession" in req:
+        return MacNativeEngine().execute({"selectSession": str(req["selectSession"])})
     if req.get("menuOutline") or req.get("menuAction"):
         return MacNativeEngine().execute({k: req[k] for k in ("menuOutline", "menuAction") if req.get(k)})
     if req.get("togglePreview"):
@@ -760,6 +769,8 @@ Native macOS
   fmu annotate --clear [--app NAME | --session ID]   Clear marks on the native HUD or an open tab
   fmu --highlight         Flash neon highlight border around active target window on screen
   fmu --live-view on|off  Show or permanently hide the floating Live View monitor (saved in ~/.fmu/prefs.json)
+  fmu preview off|on|status
+                          Disable/enable live preview capture globally (saved in ~/.fmu/prefs.json) or inspect status
   fmu --stop              Immediately stop active fmu agent work (same as menu bar Stop)
   fmu --resume            Clear user stop latch and resume fmu (same as menu bar Resume)
 
@@ -1999,6 +2010,49 @@ def _dispatch_cli(bin_path: Path | None, *, help_requested: bool) -> int:
         from fmu.mac_engine import clear_user_stop
 
         print(clear_user_stop())
+        return 0
+    if len(sys.argv) >= 2 and sys.argv[1] in ("--preview", "preview"):
+        from fmu.browser_cdp import _preview_enabled, _preview_watching_file
+        from fmu.mac_engine import MacNativeEngine, _menubar_socket_path
+        from fmu.prefs import load_prefs, save_prefs
+
+        op = sys.argv[2].lower() if len(sys.argv) >= 3 else "status"
+        if len(sys.argv) > 3 or op not in ("on", "off", "status"):
+            bad_val = " ".join(sys.argv[2:])
+            sys.stderr.write(
+                f"Error: Invalid preview subcommand {bad_val!r}: expected 'off', 'on', or 'status'.\n"
+                "Usage: fmu preview off|on|status\n"
+            )
+            return 2
+        sock_path = _menubar_socket_path()
+        if op in ("on", "off"):
+            enabled = op == "on"
+            updates: dict[str, Any] = {"livePreview": enabled}
+            if not enabled:
+                updates["liveView"] = False
+            prefs = save_prefs(updates)
+            if not enabled:
+                _preview_watching_file().unlink(missing_ok=True)
+            if Path(sock_path).exists():
+                try:
+                    print(MacNativeEngine(socket_path=sock_path).execute({"livePreview": enabled}))
+                    return 0
+                except (OSError, RuntimeError, TimeoutError):
+                    pass
+            watching = _preview_watching_file().exists()
+            print(
+                f"# fmu-preview livePreview={str(prefs.get('livePreview', True) is not False).lower()} "
+                f"liveView={str(prefs.get('liveView', False) is True).lower()} "
+                f"watching={str(watching).lower()} enabled={str(_preview_enabled()).lower()}"
+            )
+            return 0
+        prefs = load_prefs()
+        watching = _preview_watching_file().exists()
+        print(
+            f"# fmu-preview livePreview={str(prefs.get('livePreview', True) is not False).lower()} "
+            f"liveView={str(prefs.get('liveView', False) is True).lower()} "
+            f"watching={str(watching).lower()} enabled={str(_preview_enabled()).lower()}"
+        )
         return 0
     if len(sys.argv) >= 2 and sys.argv[1] in ("--live-view", "live-view"):
         if len(sys.argv) == 3 and sys.argv[2] in ("on", "off"):

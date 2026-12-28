@@ -5518,6 +5518,15 @@ class FasterMacUseRuntime:
         if "liveView" in req:
             return self.mac.execute({"liveView": bool(req["liveView"])})
 
+        if "livePreview" in req:
+            return self.mac.execute({"livePreview": bool(req["livePreview"])})
+
+        if "popover" in req:
+            return self.mac.execute({"popover": bool(req["popover"])})
+
+        if "selectSession" in req:
+            return self.mac.execute({"selectSession": str(req["selectSession"])})
+
         if req.get("menuOutline") or req.get("menuAction"):
             return self.mac.execute({k: req[k] for k in ("menuOutline", "menuAction") if req.get(k)})
 

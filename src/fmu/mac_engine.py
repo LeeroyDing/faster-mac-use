@@ -104,8 +104,61 @@ _menubar_worker_lock = threading.Lock()
 _daemon_boot_lock = threading.Lock()
 
 
+def _menubar_socket_path() -> str:
+    return os.environ.get("FMU_AX_SOCK") or DEFAULT_SOCK
+
+
+def _send_status_update_persistent(
+    conn: socket.socket | None,
+    sock_path: str,
+    payload: dict[str, Any],
+) -> socket.socket | None:
+    wire = (json.dumps({"statusUpdate": payload, "keepAlive": True}) + "\n").encode("utf-8")
+    for attempt in range(2):
+        if conn is None:
+            if not Path(sock_path).exists():
+                return None
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                s.settimeout(1.5)
+                s.connect(sock_path)
+                conn = s
+            except OSError:
+                s.close()
+                if attempt == 0:
+                    continue
+                raise
+        try:
+            conn.settimeout(1.5)
+            conn.sendall(wire)
+            buf = bytearray()
+            while b"\n" not in buf:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    if buf:
+                        try:
+                            conn.close()
+                        except OSError:
+                            pass
+                        return None
+                    raise EOFError("fmu-ax closed keep-alive socket")
+                buf.extend(chunk)
+            return conn
+        except (OSError, EOFError):
+            try:
+                conn.close()
+            except OSError:
+                pass
+            conn = None
+            if attempt == 0:
+                continue
+            raise
+    return conn
+
+
 def _menubar_worker_loop() -> None:
-    engine = MacNativeEngine(in_daemon=True)
+    conn: socket.socket | None = None
+    conn_path = ""
     pending_next: dict[str, Any] | None = None
     while True:
         if pending_next is not None:
@@ -114,19 +167,32 @@ def _menubar_worker_loop() -> None:
         else:
             item = _menubar_queue.get()
         if item.get("state") == "frame":
+            item_agent = item.get("agent")
             while True:
                 try:
                     nxt = _menubar_queue.get_nowait()
                 except queue.Empty:
                     break
-                if nxt.get("state") == "frame":
+                if nxt.get("state") == "frame" and nxt.get("agent") == item_agent:
                     item = nxt
                 else:
                     pending_next = nxt
                     break
+        sock_path = _menubar_socket_path()
+        if conn is not None and conn_path != sock_path:
+            try:
+                conn.close()
+            except OSError:
+                pass
+            conn = None
         try:
-            engine.execute({"statusUpdate": item})
-        except (OSError, RuntimeError, TimeoutError) as exc:
+            if conn is None and not Path(sock_path).exists():
+                MacNativeEngine(socket_path=sock_path, in_daemon=True).ensure_daemon()
+            conn = _send_status_update_persistent(conn, sock_path, item)
+            conn_path = sock_path if conn is not None else ""
+        except (OSError, EOFError, RuntimeError, TimeoutError) as exc:
+            conn = None
+            conn_path = ""
             record_perf_event(
                 {
                     "surface": "mac",
@@ -184,9 +250,13 @@ def notify_menubar_status(
     if is_headless is not None:
         payload["isHeadless"] = is_headless
     if sync:
+        sock_path = _menubar_socket_path()
+        conn: socket.socket | None = None
         try:
-            MacNativeEngine(in_daemon=True).execute({"statusUpdate": payload})
-        except (OSError, RuntimeError, TimeoutError) as exc:
+            if not Path(sock_path).exists():
+                MacNativeEngine(socket_path=sock_path, in_daemon=True).ensure_daemon()
+            conn = _send_status_update_persistent(None, sock_path, payload)
+        except (OSError, EOFError, RuntimeError, TimeoutError) as exc:
             record_perf_event(
                 {
                     "surface": "mac",
@@ -195,6 +265,12 @@ def notify_menubar_status(
                     "error": sanitize_error(exc),
                 }
             )
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
         return
     with _menubar_worker_lock:
         if not _menubar_worker_started:
@@ -589,23 +665,31 @@ class MacNativeEngine:
         if req.get("agent") in self.bounds_agents:
             req = {**req, "bounds": True}
         t0 = time.perf_counter()
-        is_control = "liveView" in req or "menuAction" in req or "imagePath" in req or any(
-            req.get(k) is not None and req.get(k) is not False
-            for k in (
-                "reset",
-                "stop",
-                "resume",
-                "statusBar",
-                "requestAccessibility",
-                "requestScreenCapture",
-                "clickStatusBar",
-                "highlightWindow",
-                "togglePreview",
-                "toggleZoom",
-                "menuOutline",
-                "dumpUiSnapshots",
-                "statusUpdate",
-                "getCursors",
+        is_control = (
+            "liveView" in req
+            or "livePreview" in req
+            or "popover" in req
+            or "selectSession" in req
+            or "menuAction" in req
+            or "imagePath" in req
+            or any(
+                req.get(k) is not None and req.get(k) is not False
+                for k in (
+                    "reset",
+                    "stop",
+                    "resume",
+                    "statusBar",
+                    "requestAccessibility",
+                    "requestScreenCapture",
+                    "clickStatusBar",
+                    "highlightWindow",
+                    "togglePreview",
+                    "toggleZoom",
+                    "menuOutline",
+                    "dumpUiSnapshots",
+                    "statusUpdate",
+                    "getCursors",
+                )
             )
         )
         if not is_control and is_user_stopped():

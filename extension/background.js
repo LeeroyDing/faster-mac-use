@@ -919,7 +919,7 @@ async function handleRpc(msg, nestedRecycle = false, requireCurrent = null) {
     }
     if (method === "capturePreview") {
       const { tabId, maxWidth = 1440 } = params;
-      const preview = await captureViewportPreview(tabId, maxWidth);
+      const preview = await captureViewportPreview(tabId, maxWidth, null, 1200);
       return { id, result: preview };
     }
     if (method === "stopScreencast") {
