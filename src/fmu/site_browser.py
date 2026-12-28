@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 lifan-builds. Faster Mac Use; Section 7 attribution terms in ATTRIBUTION.md.
 """Chrome resources owned by a single site invocation."""
 from contextlib import contextmanager
 import json
-import os
 import subprocess
 from urllib.parse import urlparse
 

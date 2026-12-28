@@ -6439,18 +6439,18 @@ class BrowserEngine:
             header += f' vp={res.get("vw") or sess.last_vw}x{res.get("vh") or sess.last_vh}'
         if res.get("webMcpTools"):
             header += f' webmcp={json.dumps(res["webMcpTools"])}'
-        skill_suggest_line: str | None = None
         compact_receipt = req.get("observe") == "verify" and receipt and not failed
         if not compact_receipt and sess.last_url and str(sess.last_url).startswith(("http://", "https://")):
             try:
-                from fmu.headlessify import get_sites_dir, load_adapter, maybe_skill_suggestion_notice, normalize_domain
+                from fmu.headlessify import get_sites_dir, load_adapter, is_sensitive_host, normalize_domain
 
                 # A miss scans every site file. Reuse it until another host or
                 # a newly published adapter changes the directory.
                 sites = get_sites_dir()
                 key = (normalize_domain(sess.last_url), sites, sites.stat().st_mtime_ns)
                 h_adapter = None
-                if key != self._last_adapter_miss:
+                first_lookup = key != self._last_adapter_miss
+                if first_lookup:
                     h_adapter = load_adapter(sess.last_url, sites_dir=sites)
                     self._last_adapter_miss = key if h_adapter is None else None
                 if h_adapter and isinstance(h_adapter.get("actions"), dict):
@@ -6460,9 +6460,10 @@ class BrowserEngine:
                     ]
                     if verified_acts:
                         header += f' headless_site="{h_adapter["site"]}" headless_actions={json.dumps(verified_acts[:6])}'
-                caller_client, _ = self.clients.lookup(agent_id)
-                caller_proj_path = caller_client.ident.project_path if caller_client is not None else None
-                skill_suggest_line = maybe_skill_suggestion_notice(sess.last_url, project_path=caller_proj_path)
+                    if verified_acts or any(a.get("compiled") for a in h_adapter["actions"].values()):
+                        header += f' site_cli="fmu site show {h_adapter["site"]}"'
+                elif first_lookup and key[0] and not is_sensitive_host(key[0]):
+                    header += f' site_cli="fmu learn https://{key[0]}/"'
             except OSError:
                 pass
         if not compact_receipt and ((agent_id not in sess._documented_agents and not sess.documented) or req.get("showDocs")):
@@ -6471,8 +6472,6 @@ class BrowserEngine:
             sess._documented_agents.add(agent_id)
 
         out = [header]
-        if skill_suggest_line:
-            out.append(skill_suggest_line)
         if meta_lines:
             out.extend(meta_lines)
         if res.get("errors"):

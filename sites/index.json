@@ -4,10 +4,10 @@
     {
       "slug": "github-api",
       "name": "GitHub REST API",
-      "description": "Fetch repository metadata and recent releases",
+      "description": "Fetch repository metadata, recent releases, or search public repositories",
       "domain": "api.github.com",
       "url": "api.github.com.yaml",
-      "version": 1
+      "version": 2
     },
     {
       "slug": "hn-algolia",
@@ -20,10 +20,10 @@
     {
       "slug": "linux-do",
       "name": "Linux.do",
-      "description": "List latest and development topics or search Linux.do",
+      "description": "List topics, search Linux.do or read notifications",
       "domain": "linux.do",
       "url": "linux.do.yaml",
-      "version": 1
+      "version": 2
     },
     {
       "slug": "lobsters",
@@ -68,17 +68,25 @@
     {
       "slug": "reddit-com",
       "name": "Reddit public JSON",
-      "description": "List subreddit posts",
+      "description": "List subreddit top/default posts and subreddit metadata via zero-tab MV3 fetch",
       "domain": "www.reddit.com",
       "url": "www.reddit.com.yaml",
-      "version": 1
+      "version": 2
     },
     {
       "slug": "bilibili-api",
       "name": "Bilibili",
-      "description": "List popular videos",
+      "description": "List popular and ranking videos via public Bilibili API",
       "domain": "api.bilibili.com",
       "url": "api.bilibili.com.yaml",
+      "version": 2
+    },
+    {
+      "slug": "poe-ninja",
+      "name": "poe.ninja",
+      "description": "Read Path of Exile 1 and 2 league state and currency exchange rates",
+      "domain": "poe.ninja",
+      "url": "poe.ninja.yaml",
       "version": 1
     }
   ]

@@ -716,9 +716,12 @@ USAGE_TEXT = """Usage:
   fmu '<json>'            Execute a web, macOS AX, REPL, or parallel CUA request
   fmu mcp                 Run as an MCP stdio server
   fmu setup [flags]       Install the bundled browser-routing skill & Antigravity plugin (--antigravity|--claude|--codex|--cursor|--dsh|--skill-only|--all|--with-autofill)
-  fmu site ...            Search, install, share, run, list, export, or import headlessified site adapters
+  fmu learn <url>         Capture a workflow or compile a HAR into a local Site2CLI adapter
+  fmu site ...            Search, install, share, inspect or run site adapters
+  fmu site mcp            Serve site adapters over stdio
+  fmu site heal           Recheck read actions after drift
   fmu opencli ...         Run any of 171+ jackwener/OpenCLI adapters over FMU's existing MV3 extension (0 extra extension/daemon)
-  fmu headlessify ...     Detect repeated sites, capture/probe headless APIs, heal drift, or scaffold user-approved skills (suggest|watch|probe|analyze|skill|heal)
+  fmu headlessify ...     Inspect network traffic (watch|probe|analyze)
   fmu autofill-plan ...   Extract 1-turn Agent Autofill field metadata, @uid locators, OTP handoff & confirmation gate (--url|--tab|--snapshot|--html)
   fmu report-issue ...    Draft or submit a sanitized GitHub issue (--category --title --description [--confirmed-by-user] [--json])
   fmu update [flags]      Check for updates or upgrade fmu and resync installed skills/plugins (--check|--json|--no-setup)
@@ -764,6 +767,8 @@ def _should_emit_tty_update_notice(argv: list[str]) -> bool:
         "--menubar",
         "autofill-plan",
         "--autofill-plan",
+        "learn",
+        "--learn",
         "site",
         "--site",
         "opencli",
@@ -1048,7 +1053,7 @@ def _run_autofill_plan_cli(argv: list[str], *, bin_path: Path | None = None) -> 
 def _parse_kv_flags(extra: list[str]) -> tuple[dict[str, Any], dict[str, Any]]:
     """Split arbitrary --arg val flags into (action_args, runner_opts)."""
     args: dict[str, Any] = {}
-    opts: dict[str, Any] = {"json": False, "raw": False, "confirm_write": False, "adapter": None, "pages": 1, "auto_heal": False}
+    opts: dict[str, Any] = {"json": False, "raw": False, "confirm_write": False, "adapter": None, "pages": 1, "auto_heal": False, "max_chars": 16000}
     i = 0
     while i < len(extra):
         tok = extra[i]
@@ -1064,6 +1069,9 @@ def _parse_kv_flags(extra: list[str]) -> tuple[dict[str, Any], dict[str, Any]]:
         elif tok == "--auto-heal":
             opts["auto_heal"] = True
             i += 1
+        elif tok == "--max-chars" and i + 1 < len(extra):
+            opts["max_chars"] = max(1024, int(extra[i + 1]))
+            i += 2
         elif tok == "--pages" and i + 1 < len(extra):
             opts["pages"] = max(1, int(extra[i + 1]))
             i += 2
@@ -1112,12 +1120,13 @@ def _parse_kv_flags(extra: list[str]) -> tuple[dict[str, Any], dict[str, Any]]:
 def _run_site_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
     usage = (
         "Usage:\n"
+        "  fmu learn <url> [--name NAME] [--from-har FILE] [--json]\n"
         "  fmu site search [query] [--registry file|url] [--json]\n"
         "  fmu site install <slug> [--registry file|url] [--sites-dir dir] [--force] [--json]\n"
         "  fmu site share <slug> [--sites-dir dir] [--out dir] [--json]\n"
         "  fmu site list [--json]\n"
         "  fmu site show <site> [--json]\n"
-        "  fmu site [run] <site> <action> [--arg val ...] [--adapter path] [--json] [--raw] [--confirm-write]\n"
+        "  fmu site [run] <site> <action> [--arg NAME VALUE ...] [--pages N] [--max-chars N] [--auto-heal] [--adapter path] [--json] [--raw] [--confirm-write]\n"
         "  fmu site export <site> [--format yaml|json] [-o file]\n"
         "  fmu site import <file>\n"
         "  fmu site delete <site>\n"
@@ -1207,38 +1216,85 @@ def _run_site_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
         parser.add_argument("--from-har", dest="from_har", default=None)
         parser.add_argument("--json", action="store_true", dest="json_output")
         args = parser.parse_args(rest)
+        from fmu.headlessify import execute_http_tier1, save_adapter
         from fmu.site_compiler import compile_har, compile_samples
+
         if args.from_har:
             compiled = compile_har(args.from_har, name=args.name)
         else:
-            # Capture in an isolated Agent tab. EOF makes this usable from
-            # scripts while an interactive caller can perform the workflow
-            # before pressing Enter to compile it.
+            # Fast zero-tab path when URL is already a direct JSON endpoint (T1 HTTP -> T2 MV3 bgFetch).
             entry = bin_path if (bin_path and bin_path.is_file()) else Path(__file__).resolve()
-            started = json.loads(execute_via_daemon({"headlessify": {"op": "startCapture", "url": args.url, "mode": "chrome"}}, entry))
-            if not started.get("ok"):
-                raise ValueError(started.get("error") or "Unable to start site capture")
-            tab_id = str(started["tabId"])
-            try:
-                sys.stderr.write(f'Learning network on Agent tab "{tab_id}". Press Enter to stop capture...\n')
-                sys.stderr.flush()
+            direct_event: dict[str, Any] | None = None
+            t1 = execute_http_tier1(args.url)
+            if t1.get("ok") and t1.get("json") is not None:
+                direct_event = {
+                    "url": str(t1.get("url") or args.url),
+                    "method": "GET",
+                    "status": int(t1.get("status") or 200),
+                    "mime_type": str(t1.get("contentType") or "application/json"),
+                    "resource_type": "fetch",
+                    "response_json": t1["json"],
+                }
+            elif can_connect_runtime_daemon():
                 try:
-                    input()
-                except (EOFError, KeyboardInterrupt):
-                    pass
-                stopped = json.loads(execute_via_daemon({"headlessify": {"op": "stopCapture", "tabId": tab_id}}, entry))
-            except (EOFError, KeyboardInterrupt, OSError, RuntimeError, ValueError):
-                execute_via_daemon({"headlessify": {"op": "stopCapture", "tabId": tab_id}}, entry)
-                raise
-            compiled = compile_samples(stopped.get("records") or [], name=args.name, url=args.url,
-                                       ui_actions=stopped.get("actions") or [])
-        from fmu.headlessify import save_adapter
+                    t2 = json.loads(execute_via_daemon({"bgFetch": {"url": args.url, "headers": {"Accept": "application/json"}}}, entry))
+                except (OSError, ValueError):
+                    t2 = {}
+                if t2.get("ok") and t2.get("json") is not None:
+                    direct_event = {
+                        "url": str(t2.get("url") or args.url),
+                        "method": "GET",
+                        "status": int(t2.get("status") or 200),
+                        "mime_type": str(t2.get("contentType") or "application/json"),
+                        "resource_type": "fetch",
+                        "request_headers": {"Cookie": "chrome_session=1"},
+                        "response_json": t2["json"],
+                    }
+            if direct_event is not None:
+                compiled = compile_samples([direct_event], name=args.name, url=args.url)
+            else:
+                # Capture in an isolated ephemeral Agent tab and always close it cleanly.
+                started = json.loads(
+                    execute_via_daemon(
+                        {"headlessify": {"op": "startCapture", "url": args.url, "mode": "chrome", "ephemeral": True}},
+                        entry,
+                    )
+                )
+                if not started.get("ok"):
+                    raise ValueError(started.get("error") or "Unable to start site capture")
+                tab_id = str(started["tabId"])
+                try:
+                    sys.stderr.write(f'Learning network on Agent tab "{tab_id}". Press Enter to stop capture...\n')
+                    sys.stderr.flush()
+                    try:
+                        input()
+                    except (EOFError, KeyboardInterrupt):
+                        pass
+                    stopped = json.loads(
+                        execute_via_daemon({"headlessify": {"op": "stopCapture", "tabId": tab_id, "closeTab": True}}, entry)
+                    )
+                except (EOFError, KeyboardInterrupt, OSError, RuntimeError, ValueError):
+                    execute_via_daemon({"headlessify": {"op": "stopCapture", "tabId": tab_id, "closeTab": True}}, entry)
+                    raise
+                compiled = compile_samples(
+                    stopped.get("records") or [],
+                    name=args.name,
+                    url=args.url,
+                    ui_actions=stopped.get("actions") or [],
+                )
         saved = [str(save_adapter(adapter, merge=True)) for adapter in compiled.values()]
-        result = {"ok": True, "sites": sorted(compiled), "saved": saved,
-                  "samples": sum(action.get("samples", 1) for adapter in compiled.values()
-                                  for action in (adapter.get("actions") or {}).values())}
+        result = {
+            "ok": bool(saved),
+            "sites": sorted(compiled),
+            "saved": saved,
+            "samples": sum(
+                action.get("samples", 1)
+                for adapter in compiled.values()
+                for action in (adapter.get("actions") or {}).values()
+            ),
+        }
         sys.stdout.write((json.dumps(result, ensure_ascii=False, indent=2) if args.json_output else f"# fmu-learn sites={len(saved)} saved={json.dumps(saved)}") + "\n")
-        return 0
+        return 0 if saved else 1
 
     if sub == "mcp":
         if any(item in ("-h", "--help", "help") for item in rest):
@@ -1262,6 +1318,9 @@ def _run_site_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
         return 0
 
     if sub == "heal":
+        if rest and rest[0] in ("--help", "-h"):
+            sys.stdout.write("Usage: fmu site heal <site> [action] [--arg NAME VALUE ...] [--json]\n")
+            return 0
         if not rest:
             sys.stderr.write("Usage: fmu site heal <site> [action] [--json]\n")
             return 2
@@ -1313,7 +1372,10 @@ def _run_site_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
         if len(rest) < 1:
             sys.stderr.write(usage)
             return 2
-        site_name, action_name, flag_tokens = sub, rest[0], rest[1:]
+        if rest[0].startswith("--"):
+            site_name, action_name, flag_tokens = sub, "auto", rest
+        else:
+            site_name, action_name, flag_tokens = sub, rest[0], rest[1:]
 
     action_args, opts = _parse_kv_flags(flag_tokens)
 
@@ -1348,6 +1410,7 @@ def _run_site_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
                 "raw": opts["raw"],
                 "adapterPath": opts["adapter"],
                 "pages": opts["pages"],
+                "maxChars": opts["max_chars"],
                 "autoHeal": opts["auto_heal"],
             }
         }
@@ -1366,17 +1429,33 @@ def _run_site_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
             raw=opts["raw"],
             adapter_path=opts["adapter"],
             pages=opts["pages"],
+            max_chars=opts["max_chars"],
             auto_heal=opts["auto_heal"],
         )
 
     if opts["auto_heal"] and (int(result.get("status") or 0) in (401, 403) or result.get("drift_detected")):
+        entry = bin_path if (bin_path and bin_path.is_file()) else Path(__file__).resolve()
         heal_raw = execute_via_daemon({"headlessify": {"op": "heal", "domain": site_name, "action": action_name}}, entry)
         try:
             healed = json.loads(heal_raw)
         except ValueError:
             healed = {"ok": False}
         if healed.get("ok"):
-            result = execute_via_daemon({"runSite": {"site": site_name, "action": action_name, "args": action_args, "pages": opts["pages"], "confirmWrite": opts["confirm_write"], "raw": opts["raw"], "adapterPath": opts["adapter"]}}, entry)
+            result = execute_via_daemon(
+                {
+                    "runSite": {
+                        "site": site_name,
+                        "action": action_name,
+                        "args": action_args,
+                        "pages": opts["pages"],
+                        "maxChars": opts["max_chars"],
+                        "confirmWrite": opts["confirm_write"],
+                        "raw": opts["raw"],
+                        "adapterPath": opts["adapter"],
+                    }
+                },
+                entry,
+            )
             if isinstance(result, str):
                 result = json.loads(result)
 
@@ -1481,23 +1560,17 @@ def _run_headlessify_cli(argv: list[str], *, bin_path: Path | None = None) -> in
     import argparse
 
     from fmu.headlessify import (
-        format_suggest_report,
         normalize_domain,
         probe_and_verify_action,
         save_adapter,
-        scaffold_site_skill,
-        suggest_headlessify_candidates,
         synthesize_actions_from_trace,
     )
 
     usage = (
         "Usage:\n"
-        "  fmu headlessify suggest [--days 14] [--min-sessions 3] [--min-calls 15] [--json]\n"
         "  fmu headlessify probe <url> [--domain <dom>] [--action <name>] [--no-save] [--allow-sensitive] [--json]\n"
         "  fmu headlessify watch [url_or_tab] [--mode chrome|headless] [--out trace.jsonl] [--no-save] [--json]\n"
         "  fmu headlessify analyze <trace.jsonl> [--probe] [--save] [--allow-sensitive] [--json]\n"
-        "  fmu headlessify skill <domain> (--dest <dir> | --project <project-dir> | --global) [--name <skill-name>] [--dry-run] [--json]\n"
-        "  fmu headlessify heal <domain> [--json]\n"
     )
     if not argv or argv[0] in ("-h", "--help", "help"):
         sys.stdout.write(usage)
@@ -1506,26 +1579,6 @@ def _run_headlessify_cli(argv: list[str], *, bin_path: Path | None = None) -> in
     sub = argv[0]
     rest = argv[1:]
     entry = bin_path if (bin_path and bin_path.is_file()) else Path(__file__).resolve()
-
-    if sub == "suggest":
-        p = argparse.ArgumentParser(prog="fmu headlessify suggest")
-        p.add_argument("--days", type=int, default=14)
-        p.add_argument("--min-sessions", type=int, default=3)
-        p.add_argument("--min-calls", type=int, default=15)
-        p.add_argument("--limit", type=int, default=15)
-        p.add_argument("--json", action="store_true", dest="json_output")
-        args = p.parse_args(rest)
-        cands = suggest_headlessify_candidates(
-            days=args.days,
-            min_sessions=args.min_sessions,
-            min_calls=args.min_calls,
-            limit=args.limit,
-        )
-        if args.json_output:
-            sys.stdout.write(json.dumps(cands, ensure_ascii=False, indent=2) + "\n")
-        else:
-            sys.stdout.write(format_suggest_report(cands, days=args.days) + "\n")
-        return 0
 
     if sub == "probe":
         p = argparse.ArgumentParser(prog="fmu headlessify probe")
@@ -1724,56 +1777,6 @@ def _run_headlessify_cli(argv: list[str], *, bin_path: Path | None = None) -> in
         sys.stdout.write(json.dumps(out_obj, ensure_ascii=False, indent=2) + "\n")
         return 0
 
-    if sub == "skill":
-        p = argparse.ArgumentParser(
-            prog="fmu headlessify skill",
-            description="Scaffold a portable Agent Skill from a verified site adapter (invoke only after user approval).",
-        )
-        p.add_argument("domain", help="Site slug or domain in ~/.fmu/sites/")
-        dest_grp = p.add_mutually_exclusive_group(required=True)
-        dest_grp.add_argument("--dest", help="Exact destination skill directory")
-        dest_grp.add_argument("--project", help="User's project directory (writes to <project>/.agents/skills/<name>)")
-        dest_grp.add_argument("--global", action="store_true", dest="is_global", help="Install into ~/.agents/skills/<name>")
-        p.add_argument("--name", default=None, help="Custom skill directory name (default: site-<slug>)")
-        p.add_argument("--dry-run", action="store_true")
-        p.add_argument("--json", action="store_true", dest="json_output")
-        args = p.parse_args(rest)
-        try:
-            res = scaffold_site_skill(
-                args.domain,
-                dest_dir=args.dest,
-                project_dir=args.project,
-                is_global=args.is_global,
-                skill_name=args.name,
-                dry_run=args.dry_run,
-            )
-        except ValueError as exc:
-            sys.stderr.write(f"Error: {exc}\n")
-            return 1
-        if args.json_output:
-            sys.stdout.write(json.dumps(res, ensure_ascii=False, indent=2) + "\n")
-        else:
-            verb = "planned" if res["dry_run"] else "created"
-            sys.stdout.write(f'# fmu-headlessify skill {verb} name="{res["skill_name"]}" dir="{res["target_dir"]}"\n')
-            for f in res["files"]:
-                sys.stdout.write(f"  - {f}\n")
-        return 0
-
-    if sub == "heal":
-        p = argparse.ArgumentParser(prog="fmu headlessify heal")
-        p.add_argument("domain", help="Site slug or domain to re-verify / heal")
-        p.add_argument("--json", action="store_true", dest="json_output")
-        args = p.parse_args(rest)
-        out_str = execute_via_daemon({"headlessify": {"op": "heal", "domain": args.domain}}, entry)
-        sys.stdout.write(out_str + "\n")
-        try:
-            return 0 if json.loads(out_str).get("ok") else 1
-        except ValueError:
-            return 1
-
-    if "--help" in rest:
-        sys.stdout.write(usage)
-        return 0
     sys.stderr.write(f"Unknown headlessify subcommand: {sub}\n{usage}")
     return 2
 
@@ -1884,6 +1887,8 @@ def _dispatch_cli(bin_path: Path | None, *, help_requested: bool) -> int:
     if command in ("learn", "--learn"):
         return _run_site_cli(["learn", *args], bin_path=bin_path)
     if command in ("site", "--site"):
+        if help_requested and sys.argv[2:3] in (["heal"], ["mcp"]):
+            args = [sys.argv[2], "--help"]
         return _run_site_cli(args, bin_path=bin_path)
     if command in ("opencli", "--opencli"):
         return _run_opencli_cli(args, bin_path=bin_path)

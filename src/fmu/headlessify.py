@@ -1,18 +1,16 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (C) 2026 lifan-builds. Faster Mac Use; Section 7 attribution terms in ATTRIBUTION.md.
-"""Automatic browser-to-headless distillation, 5-tier site adapter runner, and project-aware skill scaffolding.
+"""Automatic browser-to-headless distillation, 5-tier site adapter runner, and Site2CLI guidance.
 
 Core invariants:
 - Turning read-only endpoints headless (`~/.fmu/sites/<domain>.yaml`) happens automatically when safe.
 - Write actions (`side_effect: "write"`) are never auto-probed and always require explicit confirmation.
 - Generated adapters are secret-scrubbed and validated before save/export/import.
-- Skills (`SKILL.md` + `adapter.yaml` + `scripts/run.py`) are suggested to the user (defaulting to the
-  calling project folder when usage concentrates there) and written only on explicit user approval.
 """
 
 from __future__ import annotations
 
-from collections import Counter, defaultdict
+from collections import Counter
 import copy
 from datetime import datetime, timezone
 import fcntl
@@ -33,12 +31,10 @@ from urllib.request import Request, urlopen
 
 import yaml  # type: ignore[import-untyped]
 
-from fmu.sessions import is_non_workspace_path
 from fmu.telemetry import (
     _BEARER_TOKEN_RE,
     _SECRET_TOKEN_RE,
     _is_luhn_payment_card,
-    load_perf_events,
     record_perf_event,
 )
 
@@ -88,7 +84,6 @@ DEFAULT_RATE_LIMIT_MS = 350
 AUTO_PROBE_COOLDOWN_SEC = 600.0
 AUTO_MAX_ACTIONS_PER_SITE = 6
 AUTO_MAX_PROJECTED_TOKENS = 3000
-SKILL_NOTICE_COOLDOWN_SEC = 24 * 3600.0
 
 _STATIC_EXTS = frozenset(
     {
@@ -1081,6 +1076,110 @@ def extract_projection(payload: Any, extract_spec: dict[str, Any] | None, args: 
     return target
 
 
+def cap_site_output(data: Any, max_chars: int = 16000) -> tuple[Any, bool]:
+    """Keep structured Site2CLI responses compact while retaining complete rows."""
+    limit = max(1024, int(max_chars))
+    encoded = json.dumps(data, ensure_ascii=False)
+    if len(encoded) <= limit:
+        return data, False
+    if isinstance(data, list):
+        kept: list[Any] = []
+        used = 2  # []
+        for row in data:
+            row_len = len(json.dumps(row, ensure_ascii=False))
+            sep = 2 if kept else 0
+            if used + sep + row_len > limit:
+                break
+            kept.append(row)
+            used += sep + row_len
+        if kept:
+            return kept, len(kept) != len(data)
+        if data:
+            first = data[0]
+            if isinstance(first, dict):
+                budget = max(64, (limit - 64) // max(len(first), 1))
+                compact_row = {
+                    k: (v[:budget] + "…" if isinstance(v, str) and len(v) > budget else v)
+                    for k, v in first.items()
+                }
+                if len(json.dumps([compact_row], ensure_ascii=False)) <= limit:
+                    return [compact_row], True
+            return encoded[:limit], True
+        return [], False
+    if isinstance(data, str):
+        return data[:limit], True
+    return encoded[:limit], True
+
+
+def select_default_read_action(adapter: dict[str, Any]) -> str | None:
+    """Pick the best verified read-only action (GET or GraphQL query) for one-call reads."""
+    actions = adapter.get("actions")
+    if not isinstance(actions, dict) or not actions:
+        return None
+    scored: list[tuple[int, str]] = []
+    for name, spec in actions.items():
+        if not isinstance(spec, dict) or str(spec.get("side_effect") or "read").lower() != "read":
+            continue
+        req = spec.get("request") if isinstance(spec.get("request"), dict) else {}
+        method = str(req.get("method") or "GET").upper()
+        body = req.get("body") if isinstance(req.get("body"), dict) else {}
+        is_gql = bool(body.get("operationName") or body.get("query"))
+        required_args = [
+            k for k, v in (spec.get("args") or {}).items()
+            if isinstance(v, dict) and v.get("required") and v.get("default") is None
+        ]
+        score = 0
+        if spec.get("verified"):
+            score += 4
+        if method == "GET" or is_gql:
+            score += 2
+        if not required_args:
+            score += 3
+        scored.append((-score, str(name)))
+    if not scored:
+        return None
+    scored.sort()
+    return scored[0][1]
+
+
+def diff_contract(
+    status: int,
+    payload: Any,
+    contract: dict[str, Any] | None,
+    *,
+    content_type: str = "",
+    reason: str = "",
+) -> dict[str, Any]:
+    """Return a structured contract diff on drift without leaking raw response rows."""
+    c = contract or {}
+    expected_status = int(c.get("status") or 200)
+    expected_ct = str(c.get("content_type") or "json")
+    actual_ct = content_type.split(";")[0].strip().lower() if content_type else ("json" if payload is not None else "unknown")
+    missing_keys = [
+        str(k) for k in (c.get("required_keys") or [])
+        if _resolve_dotted(payload, str(k)) is None
+    ]
+    actual_shape = compute_shape_hash(payload) if payload is not None else None
+    diff: dict[str, Any] = {
+        "expected_status": expected_status,
+        "actual_status": int(status),
+        "expected_content_type": expected_ct,
+        "actual_content_type": actual_ct,
+    }
+    if missing_keys:
+        diff["missing_keys"] = missing_keys
+    if c.get("shape_hash"):
+        diff["expected_shape_hash"] = c["shape_hash"]
+        diff["actual_shape_hash"] = actual_shape
+    if c.get("operation_name"):
+        diff["operation_name"] = c["operation_name"]
+    if c.get("fingerprint"):
+        diff["fingerprint"] = c["fingerprint"]
+    if reason:
+        diff["reason"] = reason
+    return diff
+
+
 def detect_soft_api_error(payload: Any) -> str | None:
     """Detect HTTP-200 JSON auth/error envelopes (e.g. Bilibili code=-101 or tRPC null-result) so probing escalates tiers."""
     if isinstance(payload, list) and payload and all(isinstance(x, dict) and "result" in x for x in payload):
@@ -1610,10 +1709,15 @@ def run_site_action(
     bg_fetch_fn=None,
     tab_fetch_fn=None,
     macro_fn=None,
+    max_chars: int = 16000,
 ) -> dict[str, Any]:
     adapter = _read_adapter_cached(Path(adapter_path).expanduser()) if adapter_path else load_adapter(site_or_domain, sites_dir=sites_dir)
     if not adapter:
         return {"ok": False, "error": f"No site adapter found for '{site_or_domain}'"}
+    if not action_name or action_name == "auto":
+        picked = select_default_read_action(adapter)
+        if picked:
+            action_name = picked
     action = adapter["actions"].get(action_name)
     if not action:
         return {"ok": False, "error": f"Unknown action '{action_name}'. Available: {', '.join(sorted(adapter['actions']))}"}
@@ -1634,7 +1738,7 @@ def run_site_action(
         while True:
             result = _run_site_action_once(
                 adapter, action_name, current, tier=tier, confirm_write=confirm_write, raw=raw,
-                bg_fetch_fn=bg_fetch_fn, tab_fetch_fn=tab_fetch_fn, macro_fn=macro_fn,
+                bg_fetch_fn=bg_fetch_fn, tab_fetch_fn=tab_fetch_fn, macro_fn=macro_fn, max_chars=max_chars,
             )
             elapsed += result.get("ms", 0)
             if result["ok"] or not auto_heal or not read:
@@ -1675,12 +1779,13 @@ def run_site_action(
             if pagination["mode"] == "offset" and "step" not in pagination:
                 step = current.get("limit", action["args"].get("limit", {}).get("default", len(data)))
             current[key] = int(start) + step
-    result.update(data=rows, pages=page + 1, ms=round(elapsed, 2), est_tokens=(len(json.dumps(rows)) + 3) // 4)
+    rows, output_truncated = cap_site_output(rows, max_chars)
+    result.update(data=rows, pages=page + 1, ms=round(elapsed, 2), est_tokens=(len(json.dumps(rows)) + 3) // 4, output_truncated=output_truncated, output_limit_chars=max_chars)
     return result
 
 
 def _run_site_action_once(adapter, action_name, args, *, tier, confirm_write, raw,
-                          bg_fetch_fn, tab_fetch_fn, macro_fn):
+                          bg_fetch_fn, tab_fetch_fn, macro_fn, max_chars=16000):
     action = adapter["actions"][action_name]
     domain = adapter["domain"]
     side_effect = action.get("side_effect", "read")
@@ -1800,6 +1905,8 @@ def _run_site_action_once(adapter, action_name, args, *, tier, confirm_write, ra
     ok_contract, reason = verify_contract(status, payload, action.get("contract"))
     if not ok_contract:
         drift_msg = "HTTP or schema mismatch" if action.get("compiled") else reason or str(res.get("error") or f"HTTP {status}")
+        actual_ct = str(res.get("contentType") or res.get("content_type") or "")
+        cdiff = diff_contract(status, payload, action.get("contract"), content_type=actual_ct, reason=drift_msg)
         record_perf_event(
             {
                 "surface": "headlessify",
@@ -1819,10 +1926,13 @@ def _run_site_action_once(adapter, action_name, args, *, tier, confirm_write, ra
             "action": action_name,
             "tier": tier,
             "status": status,
+            "content_type": actual_ct,
             "ms": elapsed_ms,
             "reason": drift_msg,
+            "contract_diff": cdiff,
             "fallback": action.get("fallback") or "browser",
-            "heal_command": f"fmu headlessify heal {domain}",
+            "heal_command": f"fmu site heal {domain} {action_name}",
+            "reprobe_command": f"fmu learn {req_spec.get('url') or url}",
         }
 
     cursor = None
@@ -1841,6 +1951,7 @@ def _run_site_action_once(adapter, action_name, args, *, tier, confirm_write, ra
         data = payload if raw else extract_projection(payload, action.get("extract"), merged_args)
     if data is None and payload is None:
         data = res.get("body", "")
+    data, output_truncated = cap_site_output(data, max_chars)
     est_tokens = max(1, (len(json.dumps(data, ensure_ascii=False)) + 3) // 4)
     record_perf_event(
         {
@@ -1863,409 +1974,8 @@ def _run_site_action_once(adapter, action_name, args, *, tier, confirm_write, ra
         "est_tokens": est_tokens,
         "_cursor": cursor,
         "data": data,
-    }
-
-
-def _projects_state_path(base_dir: Path | str | None = None) -> Path:
-    return get_headlessify_dir(base_dir) / "projects.json"
-
-
-def _notices_state_path(base_dir: Path | str | None = None) -> Path:
-    return get_headlessify_dir(base_dir) / "skill_notices.json"
-
-
-_PROJ_LOCK = threading.Lock()
-
-
-def record_project_host(
-    project_name: str | None,
-    project_path: str | None,
-    host_or_url: str | None,
-    *,
-    base_dir: Path | str | None = None,
-) -> None:
-    """Record local (0600) project -> host usage counts so skill suggestions point to the user's project folder."""
-    dom = normalize_domain(host_or_url)
-    pname = str(project_name or "").strip()
-    ppath = str(project_path or "").strip()
-    if not dom or not pname:
-        return
-    if ppath and is_non_workspace_path(ppath):
-        return
-    pfile = _projects_state_path(base_dir)
-    with _PROJ_LOCK:
-        data: dict[str, Any] = {"projects": {}, "host_projects": {}}
-        if pfile.is_file():
-            try:
-                loaded = json.loads(pfile.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    data.update(loaded)
-            except (OSError, ValueError):
-                pass
-        if ppath:
-            data.setdefault("projects", {})[pname] = ppath
-        hp = data.setdefault("host_projects", {}).setdefault(dom, {})
-        hp[pname] = int(hp.get(pname) or 0) + 1
-        try:
-            _write_private_text(pfile, json.dumps(data, indent=2, ensure_ascii=False))
-        except OSError:
-            pass
-
-
-def _load_projects_state(base_dir: Path | str | None = None) -> dict[str, Any]:
-    pfile = _projects_state_path(base_dir)
-    if not pfile.is_file():
-        return {"projects": {}, "host_projects": {}}
-    try:
-        loaded = json.loads(pfile.read_text(encoding="utf-8"))
-        return loaded if isinstance(loaded, dict) else {"projects": {}, "host_projects": {}}
-    except (OSError, ValueError):
-        return {"projects": {}, "host_projects": {}}
-
-
-def _skill_exists_at(skill_slug: str, project_path: str | None = None) -> tuple[bool, str | None]:
-    names = (f"site-{skill_slug}", skill_slug)
-    roots: list[Path] = []
-    if project_path:
-        roots.append(Path(project_path).expanduser() / ".agents" / "skills")
-    roots.append(Path.home() / ".agents" / "skills")
-    for root in roots:
-        for name in names:
-            cand = root / name / "SKILL.md"
-            if cand.is_file():
-                return True, str(cand)
-    return False, None
-
-
-def suggest_headlessify_candidates(
-    *,
-    days: int = 14,
-    min_sessions: int = 3,
-    min_calls: int = 15,
-    limit: int = 15,
-    log_dir: Path | None = None,
-    sites_dir: Path | str | None = None,
-    base_dir: Path | str | None = None,
-) -> list[dict[str, Any]]:
-    """Rank repeated browser hosts from perf-*.jsonl and recommend project-local vs global skill destinations."""
-    events = load_perf_events(days=days, log_dir=log_dir)
-    proj_state = _load_projects_state(base_dir)
-    proj_paths: dict[str, str] = proj_state.get("projects") or {}
-    host_projects_state: dict[str, dict[str, int]] = proj_state.get("host_projects") or {}
-
-    adapters_by_dom = {normalize_domain(a.get("domain")): a for a in list_adapters(sites_dir=sites_dir)}
-
-    by_host: dict[str, dict[str, Any]] = defaultdict(
-        lambda: {"calls": 0, "ms": 0.0, "tokens": 0, "errors": 0, "sessions": set(), "projects": Counter()}
-    )
-
-    for ev in events:
-        if ev.get("surface") != "web":
-            continue
-        tgt = str(ev.get("target") or "").strip()
-        if not tgt or tgt in ("about:blank", "*", "<redacted-url>") or tgt.startswith("file://"):
-            continue
-        dom = normalize_domain(tgt)
-        if not dom or dom in ("localhost", "127.0.0.1", "::1"):
-            continue
-        bucket = by_host[dom]
-        bucket["calls"] += 1
-        tm = ev.get("timings_ms") if isinstance(ev.get("timings_ms"), dict) else {}
-        bucket["ms"] += float(tm.get("total") or 0.0)
-        bucket["tokens"] += int(ev.get("est_tokens") or 0)
-        bucket["errors"] += int(ev.get("error_count") or 0)
-        if ev.get("session"):
-            bucket["sessions"].add(str(ev["session"]))
-        if ev.get("project"):
-            bucket["projects"][str(ev["project"])] += 1
-
-    candidates: list[dict[str, Any]] = []
-    for dom, d in by_host.items():
-        sess_count = len(d["sessions"])
-        calls = int(d["calls"])
-        if calls < min_calls and sess_count < min_sessions:
-            continue
-        proj_counts: Counter[str] = Counter(d["projects"])
-        for pname, cnt in (host_projects_state.get(dom) or {}).items():
-            if pname not in proj_counts:
-                proj_counts[pname] = int(cnt)
-
-        dominant_project: str | None = None
-        dominant_project_path: str | None = None
-        total_proj_hits = sum(proj_counts.values())
-        if total_proj_hits > 0:
-            top_name, top_hits = proj_counts.most_common(1)[0]
-            cand_path = proj_paths.get(top_name)
-            if (
-                (top_hits / total_proj_hits) >= 0.65
-                and cand_path
-                and not is_non_workspace_path(cand_path)
-                and Path(cand_path).expanduser().is_dir()
-            ):
-                dominant_project = top_name
-                dominant_project_path = cand_path
-
-        slug = site_slug(dom)
-        scope = "project" if dominant_project_path else "global"
-        rec_dir = (
-            str(Path(dominant_project_path) / ".agents" / "skills" / f"site-{slug}")
-            if dominant_project_path
-            else str(Path.home() / ".agents" / "skills" / f"site-{slug}")
-        )
-        skill_exists, skill_path = _skill_exists_at(slug, dominant_project_path)
-        adapter = adapters_by_dom.get(dom)
-        adapter_actions = sorted((adapter.get("actions") or {}).keys()) if adapter else []
-
-        wall_sec = round(d["ms"] / 1000.0, 1)
-        err_rate = d["errors"] / max(calls, 1)
-        roi_score = round((max(sess_count, 1) * max(d["tokens"], 500) * (1.0 + err_rate)) / 1000.0, 1)
-        if adapter_actions:
-            roi_score = round(roi_score * 0.4, 1)
-
-        approve_cmd = (
-            f'fmu headlessify skill {dom} --project "{dominant_project_path}"'
-            if dominant_project_path
-            else f"fmu headlessify skill {dom} --global"
-        )
-        candidates.append(
-            {
-                "domain": dom,
-                "site": slug,
-                "calls": calls,
-                "sessions": sess_count,
-                "wall_sec": wall_sec,
-                "est_tokens": int(d["tokens"]),
-                "errors": int(d["errors"]),
-                "roi_score": roi_score,
-                "sensitive": is_sensitive_host(dom),
-                "tier0_hint": TIER0_HINTS.get(dom),
-                "has_adapter": bool(adapter_actions),
-                "adapter_actions": adapter_actions,
-                "skill_exists": skill_exists,
-                "skill_path": skill_path,
-                "recommended_skill_scope": scope,
-                "dominant_project": dominant_project,
-                "recommended_skill_dir": rec_dir,
-                "approve_skill_command": approve_cmd,
-            }
-        )
-
-    candidates.sort(key=lambda c: (-float(c["roi_score"]), -int(c["calls"])))
-    return candidates[:limit]
-
-
-def format_suggest_report(candidates: list[dict[str, Any]], *, days: int = 14) -> str:
-    if not candidates:
-        return f"# fmu-headlessify suggest window={days}d candidates=0\nNo repeated high-cost browser hosts found."
-    lines = [
-        f"# fmu-headlessify suggest window={days}d candidates={len(candidates)}",
-        "# Note: Read-only adapters auto-learn into ~/.fmu/sites/. Skills are NEVER created automatically; ask the user first.",
-    ]
-    for c in candidates:
-        status = f"adapter=[{','.join(c['adapter_actions'][:4])}]" if c["has_adapter"] else "adapter=none"
-        skill_tag = "skill=installed" if c["skill_exists"] else f"suggest_skill={c['recommended_skill_scope']}:{c['recommended_skill_dir']}"
-        t0 = f" tier0={c['tier0_hint']['tool']}" if c.get("tier0_hint") else ""
-        sens = " [sensitive:manual-only]" if c.get("sensitive") else ""
-        lines.append(
-            f"- {c['domain']}: calls={c['calls']} sess={c['sessions']} sec={c['wall_sec']}s "
-            f"tokens={c['est_tokens']} err={c['errors']} {status} {skill_tag}{t0}{sens}"
-        )
-        if not c["skill_exists"]:
-            lines.append(f"  approve: {c['approve_skill_command']}")
-    return "\n".join(lines)
-
-
-def maybe_skill_suggestion_notice(
-    host_or_url: str,
-    *,
-    project_path: str | None = None,
-    min_sessions: int = 3,
-    log_dir: Path | None = None,
-    sites_dir: Path | str | None = None,
-    base_dir: Path | str | None = None,
-) -> str | None:
-    """Return a throttled 1-line skill suggestion notice for repeated sites (never auto-creates skills)."""
-    dom = normalize_domain(host_or_url)
-    if not dom or is_sensitive_host(dom):
-        return None
-    slug = site_slug(dom)
-    exists, _ = _skill_exists_at(slug, project_path)
-    if exists:
-        return None
-
-    npath = _notices_state_path(base_dir)
-    now = time.time()
-    notices: dict[str, float] = {}
-    if npath.is_file():
-        try:
-            loaded = json.loads(npath.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                notices = {str(k): float(v) for k, v in loaded.items()}
-        except (OSError, ValueError):
-            pass
-    if now - notices.get(dom, 0.0) < SKILL_NOTICE_COOLDOWN_SEC:
-        return None
-
-    cands = suggest_headlessify_candidates(
-        days=14, min_sessions=min_sessions, min_calls=12, limit=30,
-        log_dir=log_dir, sites_dir=sites_dir, base_dir=base_dir,
-    )
-    hit = next((c for c in cands if c["domain"] == dom and not c["skill_exists"]), None)
-    if not hit:
-        return None
-
-    notices[dom] = now
-    try:
-        _write_private_text(npath, json.dumps(notices, indent=2))
-    except OSError:
-        pass
-
-    dest = (
-        str(Path(project_path) / ".agents" / "skills" / f"site-{slug}")
-        if project_path
-        else hit["recommended_skill_dir"]
-    )
-    return (
-        f'# headlessify_skill_suggest domain="{dom}" sessions={hit["sessions"]} calls={hit["calls"]} '
-        f'tokens={hit["est_tokens"]} dest="{dest}" '
-        f'(ask user before running: fmu headlessify skill {dom} --dest "{dest}")'
-    )
-
-
-def scaffold_site_skill(
-    site_or_domain: str,
-    *,
-    dest_dir: Path | str | None = None,
-    project_dir: Path | str | None = None,
-    is_global: bool = False,
-    skill_name: str | None = None,
-    dry_run: bool = False,
-    sites_dir: Path | str | None = None,
-) -> dict[str, Any]:
-    """Generate a portable, secret-free Agent Skill (`SKILL.md` + `adapter.yaml` + `scripts/run.py`) after user approval."""
-    adapter = load_adapter(site_or_domain, sites_dir=sites_dir)
-    if not adapter:
-        raise ValueError(
-            f"No site adapter found for '{site_or_domain}'. Capture or probe it first via `fmu headlessify probe {site_or_domain}` or `fmu headlessify watch`."
-        )
-    clean_adapter = {k: v for k, v in adapter.items() if not str(k).startswith("_")}
-    violations = audit_adapter_for_secrets(clean_adapter)
-    if violations:
-        raise ValueError("Refusing to scaffold skill; adapter failed secret audit: " + "; ".join(violations[:5]))
-
-    dom = str(clean_adapter["domain"])
-    slug = site_slug(dom)
-    final_skill_name = re.sub(r"[^a-z0-9-]+", "-", str(skill_name or f"site-{slug}").lower()).strip("-") or f"site-{slug}"
-
-    if dest_dir is not None:
-        target_dir = Path(dest_dir).expanduser().resolve()
-    elif project_dir is not None:
-        target_dir = Path(project_dir).expanduser().resolve() / ".agents" / "skills" / final_skill_name
-    elif is_global:
-        target_dir = Path.home() / ".agents" / "skills" / final_skill_name
-    else:
-        raise ValueError("Specify --dest <dir>, --project <project-dir>, or --global to confirm where to place the skill.")
-
-    actions = clean_adapter.get("actions") or {}
-    read_actions = [k for k, v in actions.items() if isinstance(v, dict) and str(v.get("side_effect") or "read") == "read"]
-    write_actions = [k for k, v in actions.items() if isinstance(v, dict) and str(v.get("side_effect") or "read") != "read"]
-
-    action_rows = []
-    for aname, aspec in sorted(actions.items()):
-        if not isinstance(aspec, dict):
-            continue
-        tier = aspec.get("tier", "http")
-        se = aspec.get("side_effect", "read")
-        arg_keys = ", ".join(f"`--{k}`" for k in (aspec.get("args") or {}).keys()) or "none"
-        desc = str(aspec.get("description") or "").replace("|", "\\|")
-        action_rows.append(f"| `{aname}` | `{tier}` | `{se}` | {arg_keys} | {desc} |")
-
-    write_rule = (
-        "\n- **Write confirmation gate:** Actions marked `write` (`" + "`, `".join(write_actions) + "`) "
-        "always run a dry-run preview first. Show the exact payload to the user and pass `--confirm-write` only after explicit approval.\n"
-        if write_actions
-        else ""
-    )
-
-    skill_md = (
-        f"---\n"
-        f"name: {final_skill_name}\n"
-        f"description: Headless-first workflow for {dom} via Faster Mac Use (`fmu site {slug}`) with automatic drift fallback to Chrome.\n"
-        f"---\n\n"
-        f"# {dom} (Headlessified Workflow)\n\n"
-        f"Use the verified headless adapter for `{dom}` instead of driving browser DOM clicks.\n\n"
-        f"## Quick commands\n\n"
-        f"```bash\n"
-        f"# Run a verified read action (zero browser DOM overhead)\n"
-        f"python3 scripts/run.py {read_actions[0] if read_actions else '<action>'} --json\n\n"
-        f"# Or directly via fmu\n"
-        f"fmu site {slug} {read_actions[0] if read_actions else '<action>'} --json\n"
-        f"```\n\n"
-        f"## Available actions\n\n"
-        f"| Action | Tier | Side Effect | Args | Description |\n"
-        f"| :--- | :--- | :--- | :--- | :--- |\n"
-        + ("\n".join(action_rows) if action_rows else "| *(none)* | - | - | - | - |")
-        + "\n\n## Rules & fallback\n\n"
-        f"- **Fast path first:** Prefer `fmu site {slug} <action>` (or `cua.runSite(\"{slug}\", ...)` inside `cua` REPL) before opening a browser tab.\n"
-        f"- **Never hardcode credentials:** Auth stays inside your live Chrome session (T2/T3) or OS Keychain (T1).{write_rule}"
-        f"- **On `DRIFT_DETECTED`:** Fall back to `fmu` browser mode to finish the user's task, then refresh the adapter with `fmu headlessify heal {dom}`.\n"
-    )
-
-    adapter_ext = "adapter.yaml"
-    adapter_text = _dump_adapter_text(clean_adapter)
-
-    run_py = (
-        "#!/usr/bin/env python3\n"
-        f'"""Thin runner for the headlessified {dom} skill (delegates to fmu site)."""\n\n'
-        "import os\n"
-        "from pathlib import Path\n"
-        "import shutil\n"
-        "import sys\n\n"
-        f'SITE = "{slug}"\n'
-        f'ADAPTER = Path(__file__).resolve().parents[1] / "{adapter_ext}"\n\n'
-        "def main() -> int:\n"
-        '    fmu_bin = shutil.which("fmu") or "fmu"\n'
-        "    if len(sys.argv) < 2:\n"
-        '        sys.stderr.write(f"Usage: {sys.argv[0]} <action> [--arg val] [--json] [--confirm-write]\\n")\n'
-        "        return 2\n"
-        '    cmd = [fmu_bin, "site", "run", SITE, *sys.argv[1:]]\n'
-        "    if ADAPTER.is_file():\n"
-        '        cmd.extend(["--adapter", str(ADAPTER)])\n'
-        "    os.execvp(fmu_bin, cmd)\n"
-        "    return 0\n\n"
-        'if __name__ == "__main__":\n'
-        "    raise SystemExit(main())\n"
-    )
-
-    planned_files = {
-        str(target_dir / "SKILL.md"): skill_md,
-        str(target_dir / adapter_ext): adapter_text,
-        str(target_dir / "scripts" / "run.py"): run_py,
-    }
-    if dry_run:
-        return {
-            "ok": True,
-            "dry_run": True,
-            "skill_name": final_skill_name,
-            "domain": dom,
-            "target_dir": str(target_dir),
-            "files": list(planned_files.keys()),
-        }
-
-    (target_dir / "scripts").mkdir(parents=True, exist_ok=True)
-    for fpath, content in planned_files.items():
-        p = Path(fpath)
-        p.write_text(content, encoding="utf-8")
-        if p.name == "run.py":
-            p.chmod(0o755)
-
-    return {
-        "ok": True,
-        "dry_run": False,
-        "skill_name": final_skill_name,
-        "domain": dom,
-        "target_dir": str(target_dir),
-        "files": list(planned_files.keys()),
+        "output_truncated": output_truncated,
+        "output_limit_chars": max_chars,
     }
 
 
@@ -2273,7 +1983,7 @@ class AutoHeadlessifier:
     """Non-blocking background learner that automatically verifies and saves read-only JSON site adapters.
 
     Strictly read-only (GET 200 JSON), skips sensitive hosts, probes only tab-less T1/T2 tiers,
-    audits for zero secrets before writing to `~/.fmu/sites/`, and NEVER creates skills automatically.
+    audits for zero secrets before writing to `~/.fmu/sites/`.
     """
 
     def __init__(

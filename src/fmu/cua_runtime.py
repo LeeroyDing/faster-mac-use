@@ -2787,17 +2787,6 @@ class CuaNamespace:
             raw=bool(raw),
         )
 
-    def headlessifySuggest(self, opts: dict[str, Any] | None = None) -> list[dict[str, Any]]:
-        from fmu.headlessify import suggest_headlessify_candidates
-
-        o = dict(opts or {})
-        return suggest_headlessify_candidates(
-            days=int(o.get("days", 14)),
-            min_sessions=int(o.get("minSessions", o.get("min_sessions", 3))),
-            min_calls=int(o.get("minCalls", o.get("min_calls", 15))),
-            limit=int(o.get("limit", 15)),
-        )
-
     def headlessifyProbe(self, domain: str, url: str, opts: dict[str, Any] | None = None) -> dict[str, Any]:
         from fmu.headlessify import normalize_domain, probe_and_verify_action, save_adapter, synthesize_actions_from_trace
         if isinstance(opts, dict) and isinstance(opts.get("actionSpec"), dict):
@@ -2849,7 +2838,6 @@ class CuaNamespace:
 
     list_sites = listSites
     run_site = runSite
-    headlessify_suggest = headlessifySuggest
     headlessify_probe = headlessifyProbe
 
     def getCursors(self) -> str:
@@ -4361,6 +4349,7 @@ class FasterMacUseRuntime:
         self.mac.bounds_agents = self.browser.bounds_agents = self.bounds_agents
         self._agents: dict[str, AgentSession] = {}
         self._seen_hosts: set[tuple[int, int]] = set()
+        self._site_warm_tabs: dict[str, tuple[Any, float]] = {}
         default_sess = self._get_agent_session("default")
         self.cua = default_sess.cua
         self.context_tracker = default_sess.context_tracker
@@ -5157,28 +5146,59 @@ class FasterMacUseRuntime:
                 agent="parallel",
             )
 
+    def _close_warm_site_tabs(self, *, max_age: float | None = 60.0) -> None:
+        now = time.monotonic()
+        with self._global_lock:
+            expired: list[tuple[str, Any]] = []
+            for dom, (handle, ts) in list(self._site_warm_tabs.items()):
+                alive = self.browser._is_session_alive(self.browser._tabs.get(getattr(handle, "tab_id", "")))
+                if not alive or max_age is None or (now - ts) >= max_age:
+                    self._site_warm_tabs.pop(dom, None)
+                    if alive:
+                        expired.append((dom, handle))
+            while len(self._site_warm_tabs) > 4:
+                oldest_dom = min(self._site_warm_tabs, key=lambda k: self._site_warm_tabs[k][1])
+                handle, _ = self._site_warm_tabs.pop(oldest_dom)
+                expired.append((oldest_dom, handle))
+        for _dom, handle in expired:
+            try:
+                handle.close()
+            except (OSError, RuntimeError, ValueError):
+                pass
+
+    def _lazy_site_tab_fetch(self, domain: str, url: str, opts: dict[str, Any]) -> dict[str, Any]:
+        """Reuse a warm per-host background Agent tab for T3 page_fetch without leaking tabs."""
+        self._close_warm_site_tabs(max_age=60.0)
+        existing = self.browser._find_session_for_tab_or_domain(domain)
+        if existing is not None:
+            with self._global_lock:
+                if domain in self._site_warm_tabs:
+                    self._site_warm_tabs[domain] = (self._site_warm_tabs[domain][0], time.monotonic())
+            return self.browser.tab_fetch(domain, url, opts)
+        target = urlparse(url)
+        origin = f"{target.scheme}://{target.netloc}"
+        handle = self._get_agent_session("default").cua.createBrowserTab(
+            "chrome",
+            origin + "/",
+            {"sessionLabel": "Agent", "ephemeral": True, "reuseExisting": True},
+        )
+        with self._global_lock:
+            self._site_warm_tabs[domain] = (handle, time.monotonic())
+        self._close_warm_site_tabs(max_age=60.0)
+        return self.browser.tab_fetch(domain, url, opts)
+
     def _handle_headlessify_request(self, spec: Any) -> str:
         from fmu.headlessify import (
             load_adapter,
             normalize_domain,
             probe_and_verify_action,
             save_adapter,
-            suggest_headlessify_candidates,
             synthesize_actions_from_trace,
         )
 
         if not isinstance(spec, dict):
             return json.dumps({"ok": False, "error": "headlessify payload must be a JSON object"})
         op = str(spec.get("op") or "suggest").strip().lower()
-
-        if op == "suggest":
-            cands = suggest_headlessify_candidates(
-                days=int(spec.get("days", 14)),
-                min_sessions=int(spec.get("minSessions", spec.get("min_sessions", 3))),
-                min_calls=int(spec.get("minCalls", spec.get("min_calls", 15))),
-                limit=int(spec.get("limit", 15)),
-            )
-            return json.dumps({"ok": True, "candidates": cands}, ensure_ascii=False, indent=2)
 
         if op == "probe":
             url = str(spec.get("url") or "").strip()
@@ -5233,42 +5253,44 @@ class FasterMacUseRuntime:
             return json.dumps(res, ensure_ascii=False, indent=2)
 
         if op == "heal":
-            dom = normalize_domain(spec.get("domain") or spec.get("site") or "")
-            adapter = load_adapter(dom or str(spec.get("site") or ""))
-            if not adapter:
-                return json.dumps({"ok": False, "error": f"No existing adapter found for '{spec.get('domain') or spec.get('site')}'"})
-            healed: dict[str, Any] = {}
-            failed: dict[str, Any] = {}
-            updated_actions = dict(adapter.get("actions") or {})
-            requested_action = str(spec.get("action") or "").strip()
-            for aname, aspec in list(updated_actions.items()):
-                if requested_action and aname != requested_action:
-                    continue
-                if not isinstance(aspec, dict) or str(aspec.get("side_effect") or "read") != "read":
-                    continue
-                res = probe_and_verify_action(
-                    adapter["domain"],
-                    aspec,
-                    bg_fetch_fn=self.browser.bg_fetch,
-                    tab_fetch_fn=self.browser.tab_fetch,
-                    allow_write=False,
-                )
-                if res.get("ok"):
-                    updated_actions[aname] = res["action"]
-                    healed[aname] = {"tier": res["tier"], "bench": res["action"].get("bench")}
-                else:
-                    failed[aname] = res.get("reason") or "probe failed"
-            if healed:
-                adapter["actions"] = updated_actions
-                save_adapter(adapter, merge=False)
-            return json.dumps({"ok": bool(healed), "domain": adapter["domain"], "healed": healed, "failed": failed}, ensure_ascii=False, indent=2)
+            from fmu.site_compiler import heal_site
+            from fmu.site_browser import login
+
+            site_arg = str(spec.get("domain") or spec.get("site") or "").strip()
+            action_arg = str(spec.get("action") or "").strip() or None
+            heal_args = spec.get("args") if isinstance(spec.get("args"), dict) else None
+            adapter = load_adapter(site_arg)
+            relogin = None
+            if adapter and adapter.get("login_url") and adapter.get("autofill_service"):
+                login_url = str(adapter["login_url"])
+                service = str(adapter["autofill_service"])
+                login_cua = self._get_agent_session("default").cua
+
+                def relogin(endpoint: str) -> bool:
+                    return login(login_cua, endpoint, login_url, service)
+
+            res = heal_site(
+                site_arg,
+                action_arg,
+                args=heal_args,
+                relogin=relogin,
+                bg_fetch_fn=self.browser.bg_fetch,
+                tab_fetch_fn=self._lazy_site_tab_fetch,
+            )
+            return json.dumps(res, ensure_ascii=False, indent=2)
 
         if op in ("startcapture", "start_capture"):
             tab_ref = spec.get("tabId") or spec.get("tab")
             if not tab_ref and spec.get("url"):
                 mode = str(spec.get("mode") or "chrome")
                 agent_s = self._get_agent_session("default")
-                th = agent_s.cua.createBrowserTab(mode, str(spec["url"]), {"reuseExisting": True, "sessionLabel": "Headlessify"})
+                tab_opts: dict[str, Any] = {
+                    "reuseExisting": not bool(spec.get("ephemeral")),
+                    "sessionLabel": str(spec.get("sessionLabel") or "Agent"),
+                }
+                if spec.get("ephemeral"):
+                    tab_opts["ephemeral"] = True
+                th = agent_s.cua.createBrowserTab(mode, str(spec["url"]), tab_opts)
                 tab_ref = th.tab_id
             elif tab_ref and str(tab_ref).isdigit():
                 agent_s = self._get_agent_session("default")
@@ -5283,7 +5305,11 @@ class FasterMacUseRuntime:
             tab_ref = str(spec.get("tabId") or spec.get("tab") or "")
             if not tab_ref:
                 return json.dumps({"ok": False, "error": "stopCapture requires 'tabId'"})
-            res = self.browser.stop_network_capture(tab_ref)
+            try:
+                res = self.browser.stop_network_capture(tab_ref)
+            finally:
+                if spec.get("closeTab"):
+                    self.browser.close_tab(tab_ref)
             return json.dumps(res, ensure_ascii=False)
 
         return json.dumps({"ok": False, "error": f"Unknown headlessify op: {op}"})
@@ -5317,16 +5343,6 @@ class FasterMacUseRuntime:
                 TabLedger().clear_host(*host_key)
             from fmu.telemetry import reset_telemetry_context, set_telemetry_context
 
-            if ident.project and ident.project_path:
-                url_hint = str(req.get("url") or "")
-                if not url_hint and isinstance(req.get("code"), str):
-                    m_u = re.search(r"https?://[^\s'\"`)]+", req["code"])
-                    if m_u:
-                        url_hint = m_u.group(0)
-                if url_hint:
-                    from fmu.headlessify import record_project_host
-
-                    record_project_host(ident.project, ident.project_path, url_hint)
             prev_ctx = set_telemetry_context(project=ident.project)
             try:
                 return self.execute(self._scope_request(req, client.short_id))
@@ -5640,49 +5656,33 @@ class FasterMacUseRuntime:
             rs = req["runSite"] if isinstance(req["runSite"], dict) else {}
             site_name = str(rs.get("site") or "")
             auto_heal = bool(rs.get("autoHeal") or rs.get("auto_heal"))
-            lazy_tabs: list[Any] = []
+            relogin = None
+            if auto_heal:
+                from fmu.headlessify import load_adapter
+                from fmu.site_browser import login
 
-            def lazy_tab_fetch(domain: str, url: str, opts: dict[str, Any]) -> dict[str, Any]:
-                existing = self.browser._find_session_for_tab_or_domain(domain)
-                if existing is None:
-                    target = urlparse(url)
-                    origin = f"{target.scheme}://{target.netloc}"
-                    handle = self._get_agent_session("default").cua.createBrowserTab(
-                        "chrome", origin + "/", {
-                            "sessionLabel": "Agent", "ephemeral": True, "reuseExisting": False,
-                        },
-                    )
-                    lazy_tabs.append(handle)
-                return self.browser.tab_fetch(domain, url, opts)
+                adapter = load_adapter(site_name, sites_dir=None)
+                login_url = adapter.get("login_url") if adapter else None
+                autofill_service = adapter.get("autofill_service") if adapter else None
+                if login_url and autofill_service:
+                    login_cua = self._get_agent_session("default").cua
 
-            try:
-                relogin = None
-                if auto_heal:
-                    from fmu.headlessify import load_adapter
-                    from fmu.site_browser import login
-
-                    adapter = load_adapter(site_name, sites_dir=None)
-                    login_url = adapter.get("login_url") if adapter else None
-                    autofill_service = adapter.get("autofill_service") if adapter else None
-                    if login_url and autofill_service:
-                        login_cua = self._get_agent_session("default").cua
-                        relogin = lambda endpoint: login(login_cua, endpoint, login_url, autofill_service)
-                res = run_site_action(
-                    site_name,
-                    str(rs.get("action") or ""),
-                    rs.get("args") if isinstance(rs.get("args"), dict) else {},
-                    pages=max(1, int(rs.get("pages") or 1)),
-                    auto_heal=auto_heal,
-                    relogin=relogin,
-                    confirm_write=bool(rs.get("confirmWrite") or rs.get("confirm_write")),
-                    raw=bool(rs.get("raw")),
-                    adapter_path=rs.get("adapterPath") or rs.get("adapter_path"),
-                    bg_fetch_fn=self.browser.bg_fetch,
-                    tab_fetch_fn=lazy_tab_fetch,
-                )
-            finally:
-                for handle in lazy_tabs:
-                    handle.close()
+                    def relogin(endpoint: str) -> bool:
+                        return login(login_cua, endpoint, login_url, autofill_service)
+            res = run_site_action(
+                site_name,
+                str(rs.get("action") or ""),
+                rs.get("args") if isinstance(rs.get("args"), dict) else {},
+                pages=max(1, int(rs.get("pages") or 1)),
+                max_chars=max(1024, int(rs.get("maxChars") or rs.get("max_chars") or 16000)),
+                auto_heal=auto_heal,
+                relogin=relogin,
+                confirm_write=bool(rs.get("confirmWrite") or rs.get("confirm_write")),
+                raw=bool(rs.get("raw")),
+                adapter_path=rs.get("adapterPath") or rs.get("adapter_path"),
+                bg_fetch_fn=self.browser.bg_fetch,
+                tab_fetch_fn=self._lazy_site_tab_fetch,
+            )
             return json.dumps(res, ensure_ascii=False, indent=2)
 
         if req.get("opencli") is not None:
@@ -5832,6 +5832,7 @@ class FasterMacUseRuntime:
     def shutdown(self) -> None:
         from fmu.telemetry import flush_telemetry
 
+        self._close_warm_site_tabs(max_age=None)
         self.browser.shutdown()
         self.mac.shutdown()
         flush_telemetry()

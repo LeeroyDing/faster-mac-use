@@ -5,20 +5,20 @@ from __future__ import annotations
 
 import base64
 from collections import defaultdict
+import hashlib
 import json
 from pathlib import Path
 import re
-from typing import Any
-from urllib.parse import parse_qsl, unquote, urlparse
+from urllib.parse import unquote, urlparse
 
 from fmu import headlessify as hf
 
 # Only protocol constants have defaults. Even an invariant search term is private.
-_COUNTS = {"offset", "page", "first", "limit", "size", "pagesize", "per_page", "skip"}
-_CURSORS = {"cursor", "after"}
+_COUNTS = {"offset", "page", "pn", "page_num", "first", "limit", "size", "ps", "pagesize", "page_size", "per_page", "skip"}
+_CURSORS = {"cursor", "after", "next_cursor", "end_cursor"}
 _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_-]{0,63}")
 _PRIVATE = re.compile(r"email|phone|address|otp|verification|passcode|password|secret|token|session|cookie|auth|csrf", re.I)
-_ROUTE = re.compile(r"[a-z][a-z_-]{0,31}(?:\.json)?|v[0-9]{1,2}")
+_ROUTE = re.compile(r"[a-z][a-z_-]{0,29}[0-9]{0,2}(?:\.json)?")
 _METRICS = {"number", "priority", "count", "total", "unread", "read", "at", "like", "reply",
             "sys_msg", "up", "isLogin", "hasNextPage", "views", "posts_count", "score", "code",
             "all", "liked", "notification_type", "unread_notifications", "unread_high_priority_notifications"}
@@ -75,7 +75,7 @@ def _kind(values):
 
 def _cursor_path(value, prefix=""):
     if isinstance(value, dict):
-        for key in ("endCursor", "nextCursor", "next_cursor", "next"):
+        for key in ("endCursor", "nextCursor", "next_cursor", "after", "next"):
             if key in value and not isinstance(value[key], (dict, list)):
                 return prefix + key
         for key, child in value.items():
@@ -84,6 +84,11 @@ def _cursor_path(value, prefix=""):
                 if found:
                     return found
     return None
+
+
+def _endpoint_fingerprint(method: str, path: str, operation: str | None = None) -> str:
+    raw = f"{method.upper()}:{path}:{operation or ''}".encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:16]
 
 
 def _action(group, path, hints, sample_args):
@@ -134,12 +139,15 @@ def _action(group, path, hints, sample_args):
             sample_args[key] = value
         if key_lower in _CURSORS:
             spec.update(type="string", default=None, required=False)
-            cursor = _cursor_path(first["response_json"])
             pagination.update(mode="cursor", arg=key, parameter=key_lower)
+            cursor = _cursor_path(first["response_json"])
+            if cursor:
+                pagination["next"] = cursor
         elif key_lower in _COUNTS and isinstance(value, int) and 0 <= value <= 10000 and str(value) not in hints:
             spec.update(default=value, required=False)
-            if key_lower in {"offset", "page"} and not pagination:
-                pagination.update(mode=key_lower, parameter=key_lower, arg=key)
+            if key_lower in {"offset", "page", "pn", "page_num"} and not pagination:
+                mode = "offset" if key_lower == "offset" else "page"
+                pagination.update(mode=mode, parameter=key_lower, arg=key)
                 if key_lower == "offset" and len(values) > 1 and isinstance(values[1], int) and values[1] > value:
                     pagination["step"] = values[1] - value
         elif isinstance(value, bool) and all(v == value for v in values) and not _PRIVATE.search(key):
@@ -178,6 +186,9 @@ def _action(group, path, hints, sample_args):
     payload = first["response_json"]
     extract, contract = hf._infer_extract_and_contract(payload, status=first["status"])
     contract["content_type"] = "json"
+    contract["fingerprint"] = _endpoint_fingerprint(method, path, operation)
+    if operation:
+        contract["operation_name"] = operation
     contract.pop("min_items", None)
     for field in contract.get("required_keys", []):
         for part in field.split("."):
@@ -324,10 +335,13 @@ def heal_site(site, action=None, *, sites_dir=None, args=None, probe=None, relog
     if not adapter:
         return {"ok": False, "error": "Site not found"}
     domain = adapter["domain"]
-    healed, failed = {}, {}
+    healed, failed, diagnostics = {}, {}, {}
+    updated_actions = dict(adapter["actions"])
+    changed = False
     for key, spec in adapter["actions"].items():
         if (action and key != action) or spec.get("side_effect") != "read":
             continue
+        req_url = str((spec.get("request") or {}).get("url") or f"https://{domain}/")
         if callable(probe):
             result = probe(key, spec)
             level = "L2"
@@ -341,31 +355,74 @@ def heal_site(site, action=None, *, sites_dir=None, args=None, probe=None, relog
                 continue
             if result.get("drift_detected") and callable(rerecord):
                 replacement = rerecord(domain, key)
-                if isinstance(replacement, dict):
-                    candidate = {**adapter, "actions": {**adapter["actions"], key: replacement}}
+                if isinstance(replacement, dict) and replacement.get("side_effect", "read") == "read":
+                    candidate = {**adapter, "actions": {**updated_actions, key: replacement}}
                     if hf.audit_adapter_for_secrets(candidate):
                         raise ValueError("Re-recorded adapter failed secret audit")
-                    hf.save_adapter(candidate, sites_dir=sites_dir, merge=False, backup=True)
+                    updated_actions[key] = replacement
+                    changed = True
                     healed[key] = {"tier": replacement.get("tier", "http"), "level": "L3", "steps": ["L3"]}
                     continue
+                failed[key] = "Replacement failed verification"
+                diagnostics[key] = {
+                    "contract_diff": result.get("contract_diff") or hf.diff_contract(int(result.get("status") or 0), None, spec.get("contract"), reason=str(result.get("reason") or "Replacement failed verification")),
+                    "reprobe_command": f"fmu learn {req_url}",
+                    "prior_preserved": True,
+                }
+                continue
             failed[key] = result.get("reason", "Read failed")
+            if result.get("drift_detected") or result.get("contract_diff"):
+                diagnostics[key] = {
+                    "contract_diff": result.get("contract_diff") or hf.diff_contract(int(result.get("status") or 0), None, spec.get("contract"), reason=str(result.get("reason") or "Read failed")),
+                    "reprobe_command": f"fmu learn {req_url}",
+                    "prior_preserved": True,
+                }
             continue
         try:
-            result = hf.run_site_action(site, key, args, sites_dir=sites_dir, auto_heal=True, **transport)
+            result = hf.run_site_action(site, key, args, sites_dir=sites_dir, auto_heal=True, relogin=relogin, **transport)
         except (OSError, ValueError) as exc:
             failed[key] = str(exc)
             continue
         if result["ok"]:
-            healed[key] = {"tier": result["tier"], "steps": result.get("healing", [])}
-        elif result.get("drift_detected") and action and callable(rerecord):
-            replacement = rerecord().get(domain, {}).get("actions", {}).get(key)
-            if replacement and replacement.get("side_effect") == "read":
-                checked = hf.probe_and_verify_action(domain, replacement, sample_args=args, bg_fetch_fn=transport.get("bg_fetch_fn"), tab_fetch_fn=transport.get("tab_fetch_fn"))
-                if checked["ok"]:
-                    hf.save_adapter({**adapter, "actions": {key: checked["action"]}}, sites_dir=sites_dir, merge=False, backup=True)
-                    healed[key] = {"tier": checked["tier"], "steps": ["L3"]}
-                    continue
-            failed[key] = "Replacement failed verification"
+            steps = list(result.get("healing") or [])
+            new_tier = result["tier"]
+            if new_tier != spec.get("tier"):
+                updated_actions[key] = {**spec, "tier": new_tier}
+                changed = True
+            healed[key] = {"tier": new_tier, "level": steps[-1] if steps else "L2", "steps": steps or ["L2"]}
+        elif result.get("drift_detected"):
+            diag = {
+                "status": result.get("status"),
+                "content_type": result.get("content_type", ""),
+                "contract_diff": result.get("contract_diff") or {},
+                "reprobe_command": result.get("reprobe_command") or f"fmu learn {req_url}",
+                "prior_preserved": True,
+            }
+            if callable(rerecord):
+                rec = rerecord() if not action else rerecord()
+                replacement = rec.get(domain, {}).get("actions", {}).get(key) if isinstance(rec, dict) else None
+                if replacement and replacement.get("side_effect") == "read":
+                    checked = hf.probe_and_verify_action(
+                        domain, replacement, sample_args=args,
+                        bg_fetch_fn=transport.get("bg_fetch_fn"), tab_fetch_fn=transport.get("tab_fetch_fn"),
+                    )
+                    if checked["ok"]:
+                        candidate = {**adapter, "actions": {**updated_actions, key: checked["action"]}}
+                        if not hf.audit_adapter_for_secrets(candidate):
+                            updated_actions[key] = checked["action"]
+                            changed = True
+                            healed[key] = {"tier": checked["tier"], "level": "L3", "steps": ["L3"]}
+                            continue
+                failed[key] = "Replacement failed verification"
+                diagnostics[key] = diag
+                continue
+            failed[key] = result.get("reason", "Read failed")
+            diagnostics[key] = diag
         else:
             failed[key] = result.get("reason", "Read failed")
-    return {"ok": bool(healed) and not failed, "healed": healed, "failed": failed}
+    if changed:
+        hf.save_adapter({**adapter, "actions": updated_actions}, sites_dir=sites_dir, merge=False, backup=True)
+    out = {"ok": bool(healed) and not failed, "domain": domain, "healed": healed, "failed": failed}
+    if diagnostics:
+        out["diagnostics"] = diagnostics
+    return out
