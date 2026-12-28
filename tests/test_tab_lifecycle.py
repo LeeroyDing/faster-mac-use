@@ -1282,6 +1282,308 @@ run().catch(e => { console.error(e); process.exit(1); });
         finally:
             rt.shutdown()
 
+    def test_empty_idle_headless_browser_reaped_after_manual_close(self) -> None:
+        rt = FasterMacUseRuntime()
+        try:
+            eng = rt.browser
+            fake_browser = _FakePlaywrightBrowser()
+            fake_pw = _FakePlaywright()
+            eng._raw_browser = fake_browser
+            eng._pw = fake_pw
+            eng._is_cdp_chrome = False
+
+            page = _FakePlaywrightPage("https://example.com")
+            sess = BrowserTabSession(eng, "t1", page, object(), last_url=page.url, is_extension=False)
+            eng._tabs = {"t1": sess}
+
+            eng.close_tab("t1")
+            self.assertTrue(page.is_closed())
+            self.assertIsNotNone(eng._headless_empty_since)
+
+            t0 = eng._headless_empty_since
+            assert t0 is not None
+            # Still warm before blankIdleSec elapses.
+            warm = eng.sweep_tabs(
+                now_ms=int((t0 + 30) * 1000),
+                policy_override={"mode": "safe-reap", "blankIdleSec": 180},
+            )
+            self.assertFalse(warm["headless"]["browserClosed"])
+            self.assertFalse(fake_browser.closed)
+
+            # Reaped once blankIdleSec elapses, even with 0 open headless tabs.
+            cold = eng.sweep_tabs(
+                now_ms=int((t0 + 200) * 1000),
+                policy_override={"mode": "safe-reap", "blankIdleSec": 180},
+            )
+            self.assertTrue(cold["headless"]["browserClosed"])
+            self.assertTrue(fake_browser.closed)
+            self.assertTrue(fake_pw.stopped)
+
+            # External CDP Chrome must never be closed by idle headless sweeps.
+            cdp_browser = _FakePlaywrightBrowser()
+            cdp_pw = _FakePlaywright()
+            eng._raw_browser = cdp_browser
+            eng._pw = cdp_pw
+            eng._is_cdp_chrome = True
+            cdp_res = eng.sweep_tabs(now_ms=int((t0 + 500) * 1000), force_safe_reap=True)
+            self.assertFalse(cdp_res["headless"]["browserClosed"])
+            self.assertFalse(cdp_browser.closed)
+            eng._raw_browser = None
+            eng._pw = None
+            eng._is_cdp_chrome = False
+        finally:
+            rt.shutdown()
+
+    def test_evict_dead_browser_reaps_surviving_headless_tree_and_launch_failure(self) -> None:
+        from fmu.browser_engine import _live_matching_pids, _snapshot_pid_tree
+
+        def _spawn_tree() -> tuple[subprocess.Popen[str], int]:
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-c",
+                    "import subprocess, sys, time; "
+                    "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+                    "print(c.pid, flush=True); time.sleep(60)",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+            )
+            assert proc.stdout is not None
+            child_pid = int(proc.stdout.readline().strip())
+            return proc, child_pid
+
+        class _FailingStopPw:
+            def __init__(self, proc: subprocess.Popen[str]) -> None:
+                self._connection = type("Conn", (), {"_transport": type("Tr", (), {"_proc": proc})()})()
+
+            def stop(self) -> None:
+                raise RuntimeError("simulated driver stop hang")
+
+        rt = FasterMacUseRuntime()
+        procs: list[subprocess.Popen[str]] = []
+        child_pids: list[int] = []
+        try:
+            eng = rt.browser
+            # 1. Headless mode: evicting a wedged driver kills both driver and descendant.
+            driver, child_pid = _spawn_tree()
+            procs.append(driver)
+            child_pids.append(child_pid)
+            snap = _snapshot_pid_tree(driver.pid, include_descendants=True)
+            self.assertIn(driver.pid, snap)
+            self.assertIn(child_pid, snap)
+
+            eng._raw_browser = _FakePlaywrightBrowser()
+            eng._pw = _FailingStopPw(driver)
+            eng._pw_driver_pid = driver.pid
+            eng._is_cdp_chrome = False
+            eng._evict_dead_browser()
+            driver.wait(timeout=3.0)
+            self.assertEqual(_live_matching_pids(snap), [])
+
+            # 2. External CDP mode: only driver is terminated; external child is untouched.
+            cdp_driver, ext_child_pid = _spawn_tree()
+            procs.append(cdp_driver)
+            child_pids.append(ext_child_pid)
+            ext_snap = _snapshot_pid_tree(ext_child_pid, include_descendants=False)
+            eng._raw_browser = _FakePlaywrightBrowser()
+            eng._pw = _FailingStopPw(cdp_driver)
+            eng._pw_driver_pid = cdp_driver.pid
+            eng._is_cdp_chrome = True
+            eng._evict_dead_browser()
+            cdp_driver.wait(timeout=3.0)
+            self.assertEqual(_live_matching_pids(_snapshot_pid_tree(cdp_driver.pid, include_descendants=False)), [])
+            self.assertEqual(_live_matching_pids(ext_snap), [ext_child_pid])
+
+            # 3. Launch failure cleans up started Playwright driver instead of leaking it.
+            leak_driver, leak_child_pid = _spawn_tree()
+            procs.append(leak_driver)
+            child_pids.append(leak_child_pid)
+            leak_snap = _snapshot_pid_tree(leak_driver.pid, include_descendants=True)
+
+            class _FailingLaunchPw(_FailingStopPw):
+                def __init__(self, proc: subprocess.Popen[str]) -> None:
+                    super().__init__(proc)
+                    self.chromium = type(
+                        "Chr",
+                        (),
+                        {"launch": staticmethod(lambda **kw: (_ for _ in ()).throw(RuntimeError("launch boom")))},
+                    )()
+
+            fake_ctx = type("Ctx", (), {"start": staticmethod(lambda: _FailingLaunchPw(leak_driver))})
+            with mock.patch("playwright.sync_api.sync_playwright", return_value=fake_ctx()):
+                with self.assertRaisesRegex(RuntimeError, "launch boom"):
+                    eng._ensure_browser("headless")
+            leak_driver.wait(timeout=3.0)
+            self.assertEqual(_live_matching_pids(leak_snap), [])
+            self.assertIsNone(eng._pw)
+            self.assertIsNone(eng._pw_driver_pid)
+        finally:
+            import signal as _sig
+
+            for cpid in child_pids:
+                try:
+                    os.kill(cpid, _sig.SIGKILL)
+                except OSError:
+                    pass
+            for p in procs:
+                if p.poll() is None:
+                    p.kill()
+                    p.wait(timeout=2.0)
+            rt.shutdown()
+
+    def test_shutdown_force_kills_tracked_tree_when_worker_wedged(self) -> None:
+        import threading
+        from fmu.browser_engine import BrowserEngine, _live_matching_pids, _snapshot_pid_tree
+
+        eng = BrowserEngine()
+        started = threading.Event()
+        release = threading.Event()
+        bridge_closed = False
+
+        class _StubBridge:
+            def shutdown(self) -> None:
+                nonlocal bridge_closed
+                bridge_closed = True
+
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "import subprocess, sys, time; "
+                "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+                "print(c.pid, flush=True); time.sleep(60)",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        child_pid: int | None = None
+        try:
+            assert proc.stdout is not None
+            child_pid = int(proc.stdout.readline().strip())
+            snap = _snapshot_pid_tree(proc.pid, include_descendants=True)
+            self.assertIn(child_pid, snap)
+
+            eng._pw_driver_pid = proc.pid
+            eng._is_cdp_chrome = False
+            eng._ext_bridge_inst = _StubBridge()  # type: ignore[assignment]
+
+            def _wedge() -> None:
+                started.set()
+                release.wait(timeout=10.0)
+
+            eng._cmd_q.put((_wedge, None, None))
+            self.assertTrue(started.wait(timeout=2.0))
+
+            t0 = time.monotonic()
+            eng.shutdown(timeout_s=0.3)
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 4.0)
+            proc.wait(timeout=3.0)
+            self.assertEqual(_live_matching_pids(snap), [])
+            self.assertTrue(bridge_closed)
+            # Second shutdown call must be an idempotent no-op.
+            eng.shutdown(timeout_s=0.1)
+        finally:
+            import signal as _sig
+
+            release.set()
+            eng._worker.join(timeout=2.0)
+            if child_pid is not None:
+                try:
+                    os.kill(child_pid, _sig.SIGKILL)
+                except OSError:
+                    pass
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2.0)
+
+    def test_daemon_shutdown_and_sigterm_reap_real_headless_playwright_tree(self) -> None:
+        import signal as _sig
+        import socket as _sock
+        from fmu.browser_engine import _live_matching_pids, _snapshot_pid_tree
+
+        def _send_sock(sock_path: str, payload: dict[str, Any], timeout: float = 20.0) -> str:
+            with _sock.socket(_sock.AF_UNIX, _sock.SOCK_STREAM) as s:
+                s.settimeout(timeout)
+                s.connect(sock_path)
+                s.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+                chunks: list[bytes] = []
+                while True:
+                    buf = s.recv(16384)
+                    if not buf:
+                        break
+                    chunks.append(buf)
+                    if buf.endswith(b"\n"):
+                        break
+            return b"".join(chunks).decode("utf-8", errors="replace").strip()
+
+        def _run_case(mode: str) -> None:
+            with tempfile.TemporaryDirectory(prefix="fmu-dsh-") as tmp:
+                sock_path = str(Path(tmp) / "d.sock")
+                env = {
+                    **os.environ,
+                    "PYTHONPATH": str(ROOT / "src"),
+                    "FMU_USE_EXTENSION": "0",
+                    "FMU_BRIDGE_PORT": "0",
+                    "FMU_TAB_LEDGER": str(Path(tmp) / "ledger.json"),
+                }
+                proc = subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-c",
+                        f"from fmu.cua_runtime import serve_runtime_daemon; serve_runtime_daemon({sock_path!r})",
+                    ],
+                    env=env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                descendants: dict[int, int] = {}
+                try:
+                    for _ in range(100):
+                        if Path(sock_path).exists():
+                            break
+                        self.assertIsNone(proc.poll(), "daemon exited before binding socket")
+                        time.sleep(0.05)
+                    self.assertTrue(Path(sock_path).exists())
+
+                    out = _send_sock(
+                        sock_path,
+                        {"code": 'const t = cua.createBrowserTab("headless", "about:blank"); return t.url();'},
+                    )
+                    self.assertIn("about:blank", out)
+
+                    tree = _snapshot_pid_tree(proc.pid, include_descendants=True)
+                    descendants = {pid: st for pid, st in tree.items() if pid != proc.pid}
+                    self.assertGreater(len(descendants), 0, "expected Playwright/Chromium child processes")
+
+                    if mode == "rpc":
+                        reply = _send_sock(sock_path, {"shutdown_daemon": True, "force": True})
+                        self.assertEqual(reply, "# fmu daemon stopped")
+                        # Playwright/Chromium children must already be dead when shutdown_daemon replies.
+                        self.assertEqual(_live_matching_pids(descendants), [])
+                    else:
+                        proc.send_signal(_sig.SIGTERM)
+
+                    self.assertEqual(proc.wait(timeout=10.0), 0)
+                    self.assertEqual(_live_matching_pids(descendants), [])
+                    self.assertFalse(Path(sock_path).exists())
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=3.0)
+                    for pid in _live_matching_pids(descendants):
+                        try:
+                            os.kill(pid, _sig.SIGKILL)
+                        except OSError:
+                            pass
+
+        _run_case("rpc")
+        _run_case("sigterm")
+
 
 if __name__ == "__main__":
     unittest.main()

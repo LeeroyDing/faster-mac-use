@@ -5916,11 +5916,17 @@ class FasterMacUseRuntime:
         self._close_warm_site_tabs(max_age=None)
         self.browser.shutdown()
         self.mac.shutdown()
+        self._pool.shutdown(wait=False, cancel_futures=True)
         flush_telemetry()
+
+
+class _DaemonStopSignal(BaseException):
+    """Raised in main-thread signal handler to interrupt accept() cleanly."""
 
 
 def serve_runtime_daemon(socket_path: str = DEFAULT_RUNTIME_SOCK) -> None:
     import fcntl
+    import signal
     import threading
 
     os.environ["FMU_RUNTIME_SOCK"] = socket_path
@@ -5949,6 +5955,25 @@ def serve_runtime_daemon(socket_path: str = DEFAULT_RUNTIME_SOCK) -> None:
     runtime._is_mcp_stdio = False
     runtime.browser.ensure_bridge()
     stop_ev = threading.Event()
+    shutdown_done = threading.Event()
+    reply_sent = threading.Event()
+    waiter_lock = threading.Lock()
+    shutdown_waiters = 0
+    in_shutdown = False
+    prev_handlers: dict[int, Any] = {}
+
+    if threading.current_thread() is threading.main_thread():
+        def _on_stop_signal(_signum: int, _frame: Any) -> None:
+            stop_ev.set()
+            if not in_shutdown:
+                raise _DaemonStopSignal()
+
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                prev_handlers[sig] = signal.getsignal(sig)
+                signal.signal(sig, _on_stop_signal)
+            except (OSError, ValueError):
+                pass
 
     def _maintenance_sweeper() -> None:
         from fmu.telemetry import record_perf_event, sanitize_error
@@ -5993,18 +6018,30 @@ def serve_runtime_daemon(socket_path: str = DEFAULT_RUNTIME_SOCK) -> None:
                 from fmu import __version__
                 from fmu.cli import allow_daemon_shutdown
 
+                nonlocal shutdown_waiters
                 allowed, reason = allow_daemon_shutdown(req, __version__)
                 if not allowed:
                     conn.sendall(((reason or "Error: refused shutdown_daemon") + "\n").encode("utf-8"))
                     return
-                conn.sendall(b"# fmu daemon stopped\n")
+                with waiter_lock:
+                    shutdown_waiters += 1
+                    reply_sent.clear()
                 stop_ev.set()
                 try:
                     s_wake = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    s_wake.settimeout(0.5)
                     s_wake.connect(socket_path)
                     s_wake.close()
                 except OSError:
                     pass
+                try:
+                    shutdown_done.wait(timeout=8.0)
+                    conn.sendall(b"# fmu daemon stopped\n")
+                finally:
+                    with waiter_lock:
+                        shutdown_waiters -= 1
+                        if shutdown_waiters == 0:
+                            reply_sent.set()
                 return
             from time import monotonic
             from fmu.cli import listener_timeout_s
@@ -6037,10 +6074,23 @@ def serve_runtime_daemon(socket_path: str = DEFAULT_RUNTIME_SOCK) -> None:
                 conn.close()
                 break
             threading.Thread(target=_handle_client, args=(conn,), daemon=True).start()
+    except _DaemonStopSignal:
+        pass
     finally:
+        in_shutdown = True
         stop_ev.set()
         srv.close()
         sock_file.unlink(missing_ok=True)
         runtime.shutdown()
         # Waiting daemons already hold descriptors for this inode.
         lock_fp.close()
+        shutdown_done.set()
+        with waiter_lock:
+            has_waiters = shutdown_waiters > 0
+        if has_waiters:
+            reply_sent.wait(timeout=0.5)
+        for sig, prev in prev_handlers.items():
+            try:
+                signal.signal(sig, prev)
+            except (OSError, ValueError):
+                pass

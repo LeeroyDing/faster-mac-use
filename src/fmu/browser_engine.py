@@ -13,6 +13,8 @@ import os
 from pathlib import Path
 import queue
 import re
+import signal
+import subprocess
 import threading
 import time
 from urllib.parse import urlparse
@@ -21,7 +23,7 @@ from typing import Any, Callable, Iterator
 from fmu.autofill_extract import normalize_target_origin
 from fmu.prefs import get_tab_cleanup_policy
 from fmu.request import FORM_ORIGIN_KEYS, has_form_steps, listener_deadline, requires_form_target, step_wait_ms, upload_paths, validate_execution, visual_request
-from fmu.sessions import SessionRegistry
+from fmu.sessions import SessionRegistry, proc_info
 from fmu.tab_ledger import TabLedger, ledger_claims_payload, sanitize_url, tab_key
 from fmu.mac_engine import (
     USER_STOPPED_ERROR,
@@ -129,6 +131,101 @@ def headless_executable() -> str | None:
         else "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
     )
     return chrome_bin if Path(chrome_bin).is_file() else None
+
+
+def _extract_playwright_driver_pid(pw: Any) -> int | None:
+    if pw is None:
+        return None
+    stop_self = getattr(getattr(pw, "stop", None), "__self__", None)
+    candidates = (
+        getattr(getattr(getattr(stop_self, "_client", None), "_transport", None), "_proc", None),
+        getattr(getattr(getattr(getattr(pw, "_impl_obj", None), "_connection", None), "_transport", None), "_proc", None),
+        getattr(getattr(getattr(pw, "_connection", None), "_transport", None), "_proc", None),
+    )
+    for proc in candidates:
+        pid = getattr(proc, "pid", None)
+        if isinstance(pid, int) and pid > 0:
+            return pid
+    return None
+
+
+def _snapshot_pid_tree(root_pid: int | None, *, include_descendants: bool) -> dict[int, int]:
+    if not isinstance(root_pid, int) or root_pid <= 0 or root_pid == os.getpid():
+        return {}
+    root_info = proc_info(root_pid)
+    if root_info is None:
+        return {}
+    snapshot: dict[int, int] = {root_pid: root_info.start}
+    if not include_descendants:
+        return snapshot
+    try:
+        out = subprocess.check_output(
+            ["ps", "-axo", "pid=,ppid="],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=2.0,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return snapshot
+    children: dict[int, list[int]] = {}
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) != 2:
+            continue
+        try:
+            pid, ppid = int(parts[0]), int(parts[1])
+        except ValueError:
+            continue
+        children.setdefault(ppid, []).append(pid)
+    frontier = [root_pid]
+    seen = {root_pid, os.getpid()}
+    while frontier:
+        parent = frontier.pop(0)
+        for child in children.get(parent, ()):
+            if child in seen:
+                continue
+            seen.add(child)
+            info = proc_info(child)
+            if info is not None:
+                snapshot[child] = info.start
+            frontier.append(child)
+    return snapshot
+
+
+def _live_matching_pids(snapshot: dict[int, int]) -> list[int]:
+    if not snapshot:
+        return []
+    self_pid = os.getpid()
+    live: list[int] = []
+    for pid, expected_start in snapshot.items():
+        if pid == self_pid:
+            continue
+        info = proc_info(pid)
+        if info is not None and info.start == expected_start:
+            live.append(pid)
+    return live
+
+
+def _terminate_pid_snapshot(snapshot: dict[int, int], *, grace_s: float = 0.8) -> None:
+    live = _live_matching_pids(snapshot)
+    if not live:
+        return
+    for pid in reversed(live):
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    deadline = time.monotonic() + max(0.0, float(grace_s))
+    while time.monotonic() < deadline:
+        live = _live_matching_pids(snapshot)
+        if not live:
+            return
+        time.sleep(0.05)
+    for pid in reversed(_live_matching_pids(snapshot)):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
 
 
 def _batch_target(req: dict[str, Any]) -> tuple[str, str]:
@@ -309,9 +406,13 @@ class BrowserEngine:
 
     def __init__(self) -> None:
         self._pw: Any = None
+        self._pw_driver_pid: int | None = None
         self._raw_browser: Any = None
         self._context: Any = None
         self._is_cdp_chrome: bool = False
+        self._headless_empty_since: float | None = None
+        self._shutdown_lock = threading.Lock()
+        self._shutdown_done: bool = False
         self._tabs: dict[str, BrowserTabSession] = {}
         self._tab_last_urls: dict[str, str] = {}
         self._tab_last_titles: dict[str, str] = {}
@@ -1131,15 +1232,35 @@ class BrowserEngine:
             )
         return self._is_browser_alive() and not bool(sess._raw_page.is_closed())
 
+    def _sync_headless_empty_state(self, now: float | None = None) -> None:
+        with self._state_lock:
+            if (
+                self._raw_browser is None
+                or self._is_cdp_chrome
+                or any(not sess.is_extension for sess in self._tabs.values())
+            ):
+                self._headless_empty_since = None
+            elif self._headless_empty_since is None:
+                self._headless_empty_since = time.time() if now is None else float(now)
+
+    def _force_kill_pw_tree(self, *, grace_s: float = 0.5) -> None:
+        driver_pid = self._pw_driver_pid or _extract_playwright_driver_pid(self._pw)
+        snapshot = _snapshot_pid_tree(driver_pid, include_descendants=not self._is_cdp_chrome)
+        _terminate_pid_snapshot(snapshot, grace_s=grace_s)
+
     def _evict_dead_browser(self) -> None:
         if self._worker_tid and threading.get_ident() != self._worker_tid:
             self._run_sync(self._evict_dead_browser)
             return
+        driver_pid = self._pw_driver_pid or _extract_playwright_driver_pid(self._pw)
+        is_cdp = self._is_cdp_chrome
+        pid_snapshot = _snapshot_pid_tree(driver_pid, include_descendants=not is_cdp)
         # Playwright teardown is independent of extension reconnects.
         with self._state_lock:
             for tid, sess in list(self._tabs.items()):
                 if not sess.is_extension:
                     del self._tabs[tid]
+            self._headless_empty_since = None
         self._context = None
         try:
             if self._raw_browser:
@@ -1153,7 +1274,9 @@ class BrowserEngine:
             pass
         self._raw_browser = None
         self._pw = None
+        self._pw_driver_pid = None
         self._is_cdp_chrome = False
+        _terminate_pid_snapshot(pid_snapshot)
 
     def _find_chrome_devtools_ws(self) -> str | None:
         # Never read ~/Library/Application Support/Google/Chrome/DevToolsActivePort:
@@ -1174,37 +1297,44 @@ class BrowserEngine:
         from playwright.sync_api import sync_playwright
 
         self._pw = sync_playwright().start()
-        if mode == "chrome":
-            ws_url = self._find_chrome_devtools_ws()
-            if ws_url:
-                try:
-                    self._raw_browser = self._pw.chromium.connect_over_cdp(ws_url, timeout=1500)
-                    self._context = (
-                        self._raw_browser.contexts[0]
-                        if self._raw_browser.contexts
-                        else self._raw_browser.new_context()
-                    )
-                    self._is_cdp_chrome = True
-                    return self._raw_browser
-                except _BROWSER_OPS_ERRORS:
-                    pass
-        chrome_bin = headless_executable()
-        launch_kwargs: dict[str, Any] = {
-            "headless": True,
-            "args": [
-                "--disable-background-timer-throttling",
-                "--disable-backgrounding-occluded-windows",
-                "--disable-renderer-backgrounding",
-                "--silent-debugger-extension-api",
-                "--mute-audio",
-            ],
-        }
-        if chrome_bin:
-            launch_kwargs["executable_path"] = chrome_bin
-        self._raw_browser = self._pw.chromium.launch(**launch_kwargs)
-        self._context = self._raw_browser.new_context(viewport={"width": 1280, "height": 800})
-        self._is_cdp_chrome = False
-        return self._raw_browser
+        self._pw_driver_pid = _extract_playwright_driver_pid(self._pw)
+        try:
+            if mode == "chrome":
+                ws_url = self._find_chrome_devtools_ws()
+                if ws_url:
+                    try:
+                        self._raw_browser = self._pw.chromium.connect_over_cdp(ws_url, timeout=1500)
+                        self._context = (
+                            self._raw_browser.contexts[0]
+                            if self._raw_browser.contexts
+                            else self._raw_browser.new_context()
+                        )
+                        self._is_cdp_chrome = True
+                        self._headless_empty_since = None
+                        return self._raw_browser
+                    except _BROWSER_OPS_ERRORS:
+                        pass
+            chrome_bin = headless_executable()
+            launch_kwargs: dict[str, Any] = {
+                "headless": True,
+                "args": [
+                    "--disable-background-timer-throttling",
+                    "--disable-backgrounding-occluded-windows",
+                    "--disable-renderer-backgrounding",
+                    "--silent-debugger-extension-api",
+                    "--mute-audio",
+                ],
+            }
+            if chrome_bin:
+                launch_kwargs["executable_path"] = chrome_bin
+            self._raw_browser = self._pw.chromium.launch(**launch_kwargs)
+            self._context = self._raw_browser.new_context(viewport={"width": 1280, "height": 800})
+            self._is_cdp_chrome = False
+            self._sync_headless_empty_state()
+            return self._raw_browser
+        except BaseException:
+            self._evict_dead_browser()
+            raise
 
     def _try_assign_chrome_tab_group(self, page_url: str, session_name: str, color: str = "blue") -> None:
         if not self._is_cdp_chrome or not self._raw_browser:
@@ -1679,6 +1809,7 @@ class BrowserEngine:
             pw_sess.start_playwright_screencast()
             with self._state_lock:
                 self._tabs[tid] = pw_sess
+                self._headless_empty_since = None
 
             if norm_eff_url and norm_eff_url != "about:blank":
                 page.goto(norm_eff_url, wait_until="domcontentloaded", timeout=15000)
@@ -2312,6 +2443,8 @@ class BrowserEngine:
                     sess._raw_page.close()
             except _BROWSER_OPS_ERRORS:
                 pass
+            if not sess.is_extension:
+                self._sync_headless_empty_state()
         return f"# web tab={tab_id} closed"
 
     def close_chrome_tab(self, chrome_tab_id: int, *, force: bool = False) -> str:
@@ -2492,6 +2625,8 @@ class BrowserEngine:
                     self._tabs.pop(tid)
                     self._tab_last_urls.pop(tid, None)
                     self._tab_last_titles.pop(tid, None)
+            if not sess.is_extension:
+                self._sync_headless_empty_state()
 
         for tid, sess in mine.items():
             if sess.is_extension:
@@ -2815,15 +2950,21 @@ class BrowserEngine:
             reaped.append(rec)
 
         browser_closed = False
-        if (
-            not dry_run
-            and reaped
-            and self._raw_browser is not None
-            and not self._is_cdp_chrome
-            and not any(not s.is_extension for s in self._tabs.values())
-        ):
-            self._evict_dead_browser()
-            browser_closed = True
+        no_headless_tabs = not any(not s.is_extension for s in self._tabs.values())
+        if not dry_run and self._raw_browser is not None and not self._is_cdp_chrome and no_headless_tabs:
+            should_close = bool(reaped) or bool(force_safe_reap)
+            if not should_close and not cap_only:
+                with self._state_lock:
+                    if self._headless_empty_since is None:
+                        self._headless_empty_since = cur_now
+                    empty_idle_s = max(0.0, cur_now - self._headless_empty_since)
+                should_close = empty_idle_s >= blank_idle_sec
+            if should_close:
+                self._evict_dead_browser()
+                browser_closed = True
+        elif not no_headless_tabs:
+            with self._state_lock:
+                self._headless_empty_since = None
 
         if not dry_run and reaped and self._on_tabs_pruned is not None:
             self._on_tabs_pruned()
@@ -2872,7 +3013,8 @@ class BrowserEngine:
         headless_res = {"reapedCount": 0, "reapedTabs": [], "keptTabs": [], "browserClosed": False}
         with self._state_lock:
             has_headless = any(not sess.is_extension for sess in self._tabs.values())
-        if has_headless and (policy["mode"] != "off" or force_safe_reap):
+            has_idle_headless_browser = self._raw_browser is not None and not self._is_cdp_chrome
+        if (has_headless or has_idle_headless_browser) and (policy["mode"] != "off" or force_safe_reap):
             result = self._run_sync(
                 partial(self._reap_headless_tabs_inner, policy=policy, now=cur_now_s, dry_run=dry_run,
                         force_safe_reap=force_safe_reap),
@@ -6926,6 +7068,7 @@ class BrowserEngine:
             except _BROWSER_OPS_ERRORS:
                 pass
         self._tabs.clear()
+        self._sync_headless_empty_state()
         if self._context is not None and not self._is_cdp_chrome:
             try:
                 self._context.clear_cookies()
@@ -6937,23 +7080,51 @@ class BrowserEngine:
         self.cursors.clear()
         self._next_tab_num = 1
 
-    def shutdown(self) -> None:
-        self._run_sync(self._shutdown_inner)
-
-    def _shutdown_inner(self) -> None:
-        self._cancel_pending_preview()
-        for sess in list(self._tabs.values()):
-            if not sess.is_extension:
-                try:
-                    sess._raw_page.close()
-                except _BROWSER_OPS_ERRORS:
-                    pass
-        self._tabs.clear()
-        self._evict_dead_browser()
+    def _shutdown_bridge(self) -> None:
         with self._bridge_lock:
             if self._ext_bridge_inst is not None:
                 self._ext_bridge_inst.shutdown()
                 self._ext_bridge_inst = None
+
+    def shutdown(self, timeout_s: float = 5.0) -> None:
+        with self._shutdown_lock:
+            if self._shutdown_done:
+                return
+            self._shutdown_done = True
+        if threading.get_ident() == self._worker_tid:
+            self._shutdown_inner()
+            return
+        if self._worker.is_alive():
+            ev = threading.Event()
+            box: list[Any] = []
+            self._cmd_q.put((partial(copy_context().run, self._shutdown_inner), ev, box))
+            finished = ev.wait(timeout=max(0.1, float(timeout_s)))
+            if not finished:
+                self._cancel_pending_preview()
+                self._force_kill_pw_tree(grace_s=0.5)
+                ev.wait(timeout=1.0)
+                self._shutdown_bridge()
+                flush_telemetry()
+            self._cmd_q.put(None)
+            self._worker.join(timeout=1.0)
+            return
+        self._cancel_pending_preview()
+        self._force_kill_pw_tree(grace_s=0.5)
+        self._shutdown_bridge()
+        flush_telemetry()
+
+    def _shutdown_inner(self) -> None:
+        self._cancel_pending_preview()
+        if self._is_cdp_chrome:
+            for sess in list(self._tabs.values()):
+                if not sess.is_extension:
+                    try:
+                        sess._raw_page.close()
+                    except _BROWSER_OPS_ERRORS:
+                        pass
+        self._tabs.clear()
+        self._evict_dead_browser()
+        self._shutdown_bridge()
         flush_telemetry()
 
 
