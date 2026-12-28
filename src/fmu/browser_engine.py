@@ -149,11 +149,18 @@ def _extract_playwright_driver_pid(pw: Any) -> int | None:
     return None
 
 
-def _snapshot_pid_tree(root_pid: int | None, *, include_descendants: bool) -> dict[int, int]:
+def _snapshot_pid_tree(
+    root_pid: int | None,
+    *,
+    include_descendants: bool,
+    expected_start: int | None = None,
+) -> dict[int, int]:
     if not isinstance(root_pid, int) or root_pid <= 0 or root_pid == os.getpid():
         return {}
     root_info = proc_info(root_pid)
     if root_info is None:
+        return {}
+    if expected_start is not None and root_info.start != expected_start:
         return {}
     snapshot: dict[int, int] = {root_pid: root_info.start}
     if not include_descendants:
@@ -407,6 +414,7 @@ class BrowserEngine:
     def __init__(self) -> None:
         self._pw: Any = None
         self._pw_driver_pid: int | None = None
+        self._pw_driver_start: int | None = None
         self._raw_browser: Any = None
         self._context: Any = None
         self._is_cdp_chrome: bool = False
@@ -1117,7 +1125,10 @@ class BrowserEngine:
                 return job() if queued.set_running_or_notify_cancel() else None
 
             fn = start_if_pending
-        self._cmd_q.put((partial(copy_context().run, fn), ev, box))
+        with self._shutdown_lock:
+            if self._shutdown_done:
+                raise RuntimeError("Browser engine is shutting down")
+            self._cmd_q.put((partial(copy_context().run, fn), ev, box))
         if not ev.wait(start_timeout):
             if queued.cancel():
                 return None
@@ -1245,7 +1256,12 @@ class BrowserEngine:
 
     def _force_kill_pw_tree(self, *, grace_s: float = 0.5) -> None:
         driver_pid = self._pw_driver_pid or _extract_playwright_driver_pid(self._pw)
-        snapshot = _snapshot_pid_tree(driver_pid, include_descendants=not self._is_cdp_chrome)
+        expected_start = self._pw_driver_start if driver_pid == self._pw_driver_pid else None
+        snapshot = _snapshot_pid_tree(
+            driver_pid,
+            include_descendants=not self._is_cdp_chrome,
+            expected_start=expected_start,
+        )
         _terminate_pid_snapshot(snapshot, grace_s=grace_s)
 
     def _evict_dead_browser(self) -> None:
@@ -1253,8 +1269,13 @@ class BrowserEngine:
             self._run_sync(self._evict_dead_browser)
             return
         driver_pid = self._pw_driver_pid or _extract_playwright_driver_pid(self._pw)
+        expected_start = self._pw_driver_start if driver_pid == self._pw_driver_pid else None
         is_cdp = self._is_cdp_chrome
-        pid_snapshot = _snapshot_pid_tree(driver_pid, include_descendants=not is_cdp)
+        pid_snapshot = _snapshot_pid_tree(
+            driver_pid,
+            include_descendants=not is_cdp,
+            expected_start=expected_start,
+        )
         # Playwright teardown is independent of extension reconnects.
         with self._state_lock:
             for tid, sess in list(self._tabs.items()):
@@ -1275,6 +1296,7 @@ class BrowserEngine:
         self._raw_browser = None
         self._pw = None
         self._pw_driver_pid = None
+        self._pw_driver_start = None
         self._is_cdp_chrome = False
         _terminate_pid_snapshot(pid_snapshot)
 
@@ -1298,6 +1320,8 @@ class BrowserEngine:
 
         self._pw = sync_playwright().start()
         self._pw_driver_pid = _extract_playwright_driver_pid(self._pw)
+        driver_info = proc_info(self._pw_driver_pid) if self._pw_driver_pid is not None else None
+        self._pw_driver_start = driver_info.start if driver_info is not None else None
         try:
             if mode == "chrome":
                 ws_url = self._find_chrome_devtools_ws()

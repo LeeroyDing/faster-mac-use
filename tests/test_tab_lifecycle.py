@@ -1584,6 +1584,104 @@ run().catch(e => { console.error(e); process.exit(1); });
         _run_case("rpc")
         _run_case("sigterm")
 
+    def test_snapshot_pid_tree_rejects_reused_driver_pid(self) -> None:
+        from unittest.mock import patch
+        from fmu.browser_engine import _snapshot_pid_tree
+        from fmu.sessions import ProcInfo
+
+        fake_proc = ProcInfo(pid=99999, ppid=1, name="other", start=2000)
+        with patch("fmu.browser_engine.proc_info", return_value=fake_proc):
+            self.assertEqual(
+                _snapshot_pid_tree(99999, include_descendants=True, expected_start=1000),
+                {},
+            )
+            self.assertEqual(
+                _snapshot_pid_tree(99999, include_descendants=False, expected_start=2000),
+                {99999: 2000},
+            )
+
+    def test_run_sync_rejects_work_after_shutdown_started(self) -> None:
+        from fmu.browser_engine import BrowserEngine
+
+        eng = BrowserEngine()
+        try:
+            eng.shutdown(timeout_s=1.0)
+            with self.assertRaisesRegex(RuntimeError, "shutting down"):
+                eng._run_sync(lambda: "should not run")
+        finally:
+            eng.shutdown(timeout_s=1.0)
+
+    def test_close_warm_site_tabs_timeout_allows_browser_shutdown(self) -> None:
+        import threading
+        from fmu.cua_runtime import FasterMacUseRuntime
+
+        rt = FasterMacUseRuntime()
+        block_ev = threading.Event()
+
+        class _WedgedHandle:
+            tab_id = "warm-1"
+
+            def close(self) -> None:
+                block_ev.wait(timeout=5.0)
+
+        rt.browser._tabs["warm-1"] = object()
+        rt.browser._is_session_alive = lambda sess: sess is not None  # type: ignore[method-assign]
+        rt._site_warm_tabs["example.com"] = (_WedgedHandle(), 0.0)
+        try:
+            t0 = time.monotonic()
+            rt._close_warm_site_tabs(max_age=None, timeout_s=0.1)
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 1.0)
+            self.assertEqual(rt._site_warm_tabs, {})
+        finally:
+            block_ev.set()
+            rt.browser.shutdown(timeout_s=1.0)
+            rt._pool.shutdown(wait=False, cancel_futures=True)
+
+    def test_daemon_shutdown_rpc_reports_error_on_timeout(self) -> None:
+        import json
+        import socket
+        import tempfile
+        import threading
+        from pathlib import Path
+        from unittest.mock import patch
+        from fmu.cua_runtime import serve_runtime_daemon
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sock_path = str(Path(tmp) / "fmu-timeout.sock")
+            real_wait = threading.Event.wait
+
+            def _fast_timeout_wait(self_ev: threading.Event, timeout: float | None = None) -> bool:
+                if timeout == 8.0:
+                    return False
+                return real_wait(self_ev, timeout)
+
+            with patch.object(threading.Event, "wait", _fast_timeout_wait):
+                srv_thread = threading.Thread(
+                    target=serve_runtime_daemon,
+                    args=(sock_path,),
+                    daemon=True,
+                )
+                srv_thread.start()
+                for _ in range(100):
+                    if Path(sock_path).exists():
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(Path(sock_path).exists())
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                    s.settimeout(5.0)
+                    s.connect(sock_path)
+                    s.sendall((json.dumps({"shutdown_daemon": True, "force": True}) + "\n").encode())
+                    chunks = []
+                    while True:
+                        b = s.recv(4096)
+                        if not b:
+                            break
+                        chunks.append(b)
+                    reply = b"".join(chunks).decode("utf-8", errors="replace").strip()
+                self.assertTrue(reply.startswith("Error:"), f"expected Error reply, got {reply!r}")
+                srv_thread.join(timeout=5.0)
+
 
 if __name__ == "__main__":
     unittest.main()

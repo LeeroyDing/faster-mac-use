@@ -5147,7 +5147,7 @@ class FasterMacUseRuntime:
                 agent="parallel",
             )
 
-    def _close_warm_site_tabs(self, *, max_age: float | None = 60.0) -> None:
+    def _close_warm_site_tabs(self, *, max_age: float | None = 60.0, timeout_s: float | None = None) -> None:
         now = time.monotonic()
         with self._global_lock:
             expired: list[tuple[str, Any]] = []
@@ -5161,11 +5161,24 @@ class FasterMacUseRuntime:
                 oldest_dom = min(self._site_warm_tabs, key=lambda k: self._site_warm_tabs[k][1])
                 handle, _ = self._site_warm_tabs.pop(oldest_dom)
                 expired.append((oldest_dom, handle))
-        for _dom, handle in expired:
-            try:
-                handle.close()
-            except (OSError, RuntimeError, ValueError):
-                pass
+        if not expired:
+            return
+
+        def _close_all() -> None:
+            for _dom, handle in expired:
+                try:
+                    handle.close()
+                except (OSError, RuntimeError, ValueError):
+                    pass
+
+        if timeout_s is None:
+            _close_all()
+            return
+        import threading
+
+        closer = threading.Thread(target=_close_all, name="fmu-warm-tab-close", daemon=True)
+        closer.start()
+        closer.join(timeout=max(0.0, float(timeout_s)))
 
     def _lazy_site_tab_fetch(self, domain: str, url: str, opts: dict[str, Any]) -> dict[str, Any]:
         """Reuse a warm per-host background Agent tab for T3 page_fetch without leaking tabs."""
@@ -5913,7 +5926,7 @@ class FasterMacUseRuntime:
     def shutdown(self) -> None:
         from fmu.telemetry import flush_telemetry
 
-        self._close_warm_site_tabs(max_age=None)
+        self._close_warm_site_tabs(max_age=None, timeout_s=2.0)
         self.browser.shutdown()
         self.mac.shutdown()
         self._pool.shutdown(wait=False, cancel_futures=True)
@@ -6035,8 +6048,10 @@ def serve_runtime_daemon(socket_path: str = DEFAULT_RUNTIME_SOCK) -> None:
                 except OSError:
                     pass
                 try:
-                    shutdown_done.wait(timeout=8.0)
-                    conn.sendall(b"# fmu daemon stopped\n")
+                    if shutdown_done.wait(timeout=8.0):
+                        conn.sendall(b"# fmu daemon stopped\n")
+                    else:
+                        conn.sendall(b"Error: fmu daemon shutdown did not complete before timeout\n")
                 finally:
                     with waiter_lock:
                         shutdown_waiters -= 1
