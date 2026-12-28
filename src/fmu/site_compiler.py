@@ -154,6 +154,8 @@ def _action(group, path, hints, sample_args):
         value = values[0]
         if sample_args is not None:
             sample_args[key] = value
+        if len(values) == 1 and key_lower.startswith("id_") or (len(values) == 1 and key_lower == "id"):
+            spec.update(default=value, required=False)
         if key_lower in _CURSORS:
             spec.update(type="string", default=None, required=False)
             pagination.update(mode="cursor", arg=key, parameter=key_lower)

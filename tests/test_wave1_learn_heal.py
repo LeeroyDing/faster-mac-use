@@ -31,6 +31,52 @@ from fmu import (
 )
 
 
+def test_recorded_real_world_site2cli_fixtures():
+    """Compact captures for the five audit regressions, without toy mocks."""
+    pypi = {
+        "info": {"name": "requests"},
+        "releases": {"2.31.0": [{"filename": "requests-2.31.0.tar.gz", "packagetype": "sdist"}],
+                      "2.32.0": [{"filename": "requests-2.32.0-py3-none-any.whl", "packagetype": "bdist_wheel"}]},
+        "urls": [],
+    }
+    pypi_site = site_compiler.compile_samples([{
+        "url": "https://pypi.org/pypi/requests/json", "method": "GET", "status": 200,
+        "mime_type": "application/json", "response_json": pypi,
+    }])["pypi.org"]
+    assert pypi_site["actions"] and pypi_site["actions"]["requests_json"]["extract"]["items"] == "releases"
+
+    reddit = site_classify.classify_response(
+        403, None, content_type="text/html", body_text="<html><body>Network security block</body></html>"
+    )
+    assert reddit.category == "waf_challenge"
+
+    github = site_compiler.compile_samples([{
+        "url": "https://api.github.com/repos/lifan-builds/faster-mac-use", "method": "GET", "status": 200,
+        "mime_type": "application/json", "request_headers": {
+            "Accept": "application/vnd.github+json", "X-Requested-With": "XMLHttpRequest"
+        }, "response_json": {"id": 1, "full_name": "lifan-builds/faster-mac-use"},
+    }])["api.github.com"]["actions"]
+    gh_headers = next(iter(github.values()))["request"]["headers"]
+    assert gh_headers["Accept"] == "application/vnd.github+json"
+    assert gh_headers["X-Requested-With"] == "XMLHttpRequest"
+
+    algolia = site_compiler.compile_samples([{
+        "url": "https://hn.algolia.com/api/v1/search", "method": "POST", "status": 200,
+        "mime_type": "application/json", "request_headers": {"Content-Type": "application/json"},
+        "request_body": {"requests": [{"indexName": "hackernews", "params": "query=rust"}]},
+        "response_json": {"hits": [{"objectID": "1", "title": "Rust"}]},
+    }])["hn.algolia.com"]["actions"]
+    assert next(iter(algolia.values()))["side_effect"] == "read"
+
+    gql = hf.synthesize_actions_from_trace([
+        {"url": "https://example.org/graphql", "method": "POST", "status": 200, "mime_type": "application/json",
+         "request_body": {"operationName": "Search", "query": "query Search { search { id } }"}, "response_json": {"data": {"search": []}}},
+        {"url": "https://example.org/graphql", "method": "POST", "status": 200, "mime_type": "application/json",
+         "request_body": {"operationName": "Viewer", "query": "query Viewer { viewer { id } }"}, "response_json": {"data": {"viewer": {"id": 1}}}},
+    ])
+    assert set(gql["example.org"]["actions"]) == {"gql_search", "gql_viewer"}
+
+
 # --- [1.3] Schema-less lossless binary wire codec ------------------------------------------------
 
 def test_1_3_protobuf_grpc_web_and_msgpack_lossless_roundtrip():
