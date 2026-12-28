@@ -14,6 +14,7 @@ import socket
 import sys
 import textwrap
 import time
+from urllib.parse import urlencode, urlparse, urlunparse
 from typing import Any
 
 from .autofill_extract import normalize_target_origin
@@ -2799,11 +2800,29 @@ class CuaNamespace:
 
     def headlessifyProbe(self, domain: str, url: str, opts: dict[str, Any] | None = None) -> dict[str, Any]:
         from fmu.headlessify import normalize_domain, probe_and_verify_action, save_adapter, synthesize_actions_from_trace
+        if isinstance(opts, dict) and isinstance(opts.get("actionSpec"), dict):
+            from fmu.site_compiler import probe_site
+            return probe_site({**opts, "domain": domain, "url": url}, self.runtime.browser.bg_fetch, self.runtime.browser.tab_fetch)
 
         o = dict(opts or {})
         dom = normalize_domain(domain or url)
+        probe_url = str(url)
+        probe_event = {
+            "url": probe_url,
+            "method": str(o.get("method") or "GET").upper(),
+            "status": 200,
+            "mime_type": "application/json",
+            "resource_type": "fetch",
+            "request_body": o.get("body") if o.get("body") is not None else o.get("request_body"),
+            "request_headers": o.get("headers") if isinstance(o.get("headers"), dict) else {},
+        }
+        query = o.get("query")
+        if isinstance(query, dict) and query:
+            parsed = urlparse(probe_url)
+            probe_url = urlunparse((parsed.scheme, parsed.netloc, parsed.path, parsed.params, parsed.query + ("&" if parsed.query else "") + urlencode(query, doseq=True), parsed.fragment))
+            probe_event["url"] = probe_url
         synth = synthesize_actions_from_trace(
-            [{"url": str(url), "method": str(o.get("method") or "GET").upper(), "status": 200, "mime_type": "application/json", "resource_type": "fetch"}],
+            [probe_event],
             allow_sensitive=bool(o.get("allowSensitive") or o.get("allow_sensitive")),
         )
         site_spec = synth.get(dom)
@@ -2812,6 +2831,8 @@ class CuaNamespace:
         aname, cand = next(iter(site_spec["actions"].items()))
         if o.get("action"):
             aname = str(o["action"]).strip()
+        if isinstance(o.get("auth"), dict):
+            cand.setdefault("request", {})["auth"] = dict(o["auth"])
         res = probe_and_verify_action(
             dom,
             cand,
@@ -5164,8 +5185,26 @@ class FasterMacUseRuntime:
             dom = normalize_domain(spec.get("domain") or url)
             if not url:
                 return json.dumps({"ok": False, "error": "headlessify probe requires 'url'"})
+            if isinstance(spec.get("actionSpec"), dict):
+                from fmu.site_compiler import probe_site
+                return json.dumps(probe_site({**spec, "domain": dom, "url": url}, self.browser.bg_fetch, self.browser.tab_fetch), ensure_ascii=False, indent=2)
+            probe_event = {
+                "url": url,
+                "method": str(spec.get("method") or "GET").upper(),
+                "status": 200,
+                "mime_type": "application/json",
+                "resource_type": "fetch",
+                "request_body": spec.get("body") if spec.get("body") is not None else spec.get("request_body"),
+                "request_headers": spec.get("headers") if isinstance(spec.get("headers"), dict) else {},
+            }
+            query = spec.get("query")
+            if isinstance(query, dict) and query:
+                parsed = urlparse(url)
+                sep = "&" if parsed.query else ""
+                url = urlunparse((parsed.scheme, parsed.netloc, parsed.path, parsed.params, parsed.query + sep + urlencode(query, doseq=True), parsed.fragment))
+                probe_event["url"] = url
             synth = synthesize_actions_from_trace(
-                [{"url": url, "method": str(spec.get("method") or "GET").upper(), "status": 200, "mime_type": "application/json", "resource_type": "fetch"}],
+                [probe_event],
                 allow_sensitive=bool(spec.get("allowSensitive") or spec.get("allow_sensitive")),
             )
             site_spec = synth.get(dom)
@@ -5174,6 +5213,11 @@ class FasterMacUseRuntime:
             aname, cand = next(iter(site_spec["actions"].items()))
             if spec.get("action"):
                 aname = str(spec["action"]).strip()
+            for field in ("method", "body", "query", "headers"):
+                if field in spec and spec[field] is not None:
+                    cand.setdefault("request", {})[field] = spec[field]
+            if isinstance(spec.get("auth"), dict):
+                cand.setdefault("request", {})["auth"] = dict(spec["auth"])
             res = probe_and_verify_action(
                 dom,
                 cand,
@@ -5196,7 +5240,10 @@ class FasterMacUseRuntime:
             healed: dict[str, Any] = {}
             failed: dict[str, Any] = {}
             updated_actions = dict(adapter.get("actions") or {})
+            requested_action = str(spec.get("action") or "").strip()
             for aname, aspec in list(updated_actions.items()):
+                if requested_action and aname != requested_action:
+                    continue
                 if not isinstance(aspec, dict) or str(aspec.get("side_effect") or "read") != "read":
                     continue
                 res = probe_and_verify_action(
@@ -5591,16 +5638,51 @@ class FasterMacUseRuntime:
             from fmu.headlessify import run_site_action
 
             rs = req["runSite"] if isinstance(req["runSite"], dict) else {}
-            res = run_site_action(
-                str(rs.get("site") or ""),
-                str(rs.get("action") or ""),
-                rs.get("args") if isinstance(rs.get("args"), dict) else {},
-                confirm_write=bool(rs.get("confirmWrite") or rs.get("confirm_write")),
-                raw=bool(rs.get("raw")),
-                adapter_path=rs.get("adapterPath") or rs.get("adapter_path"),
-                bg_fetch_fn=self.browser.bg_fetch,
-                tab_fetch_fn=self.browser.tab_fetch,
-            )
+            site_name = str(rs.get("site") or "")
+            auto_heal = bool(rs.get("autoHeal") or rs.get("auto_heal"))
+            lazy_tabs: list[Any] = []
+
+            def lazy_tab_fetch(domain: str, url: str, opts: dict[str, Any]) -> dict[str, Any]:
+                existing = self.browser._find_session_for_tab_or_domain(domain)
+                if existing is None:
+                    target = urlparse(url)
+                    origin = f"{target.scheme}://{target.netloc}"
+                    handle = self._get_agent_session("default").cua.createBrowserTab(
+                        "chrome", origin + "/", {
+                            "sessionLabel": "Agent", "ephemeral": True, "reuseExisting": False,
+                        },
+                    )
+                    lazy_tabs.append(handle)
+                return self.browser.tab_fetch(domain, url, opts)
+
+            try:
+                relogin = None
+                if auto_heal:
+                    from fmu.headlessify import load_adapter
+                    from fmu.site_browser import login
+
+                    adapter = load_adapter(site_name, sites_dir=None)
+                    login_url = adapter.get("login_url") if adapter else None
+                    autofill_service = adapter.get("autofill_service") if adapter else None
+                    if login_url and autofill_service:
+                        login_cua = self._get_agent_session("default").cua
+                        relogin = lambda endpoint: login(login_cua, endpoint, login_url, autofill_service)
+                res = run_site_action(
+                    site_name,
+                    str(rs.get("action") or ""),
+                    rs.get("args") if isinstance(rs.get("args"), dict) else {},
+                    pages=max(1, int(rs.get("pages") or 1)),
+                    auto_heal=auto_heal,
+                    relogin=relogin,
+                    confirm_write=bool(rs.get("confirmWrite") or rs.get("confirm_write")),
+                    raw=bool(rs.get("raw")),
+                    adapter_path=rs.get("adapterPath") or rs.get("adapter_path"),
+                    bg_fetch_fn=self.browser.bg_fetch,
+                    tab_fetch_fn=lazy_tab_fetch,
+                )
+            finally:
+                for handle in lazy_tabs:
+                    handle.close()
             return json.dumps(res, ensure_ascii=False, indent=2)
 
         if req.get("opencli") is not None:
