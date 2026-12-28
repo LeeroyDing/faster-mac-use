@@ -1273,6 +1273,8 @@ def _run_site_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
         parser.add_argument("--name", default=None)
         parser.add_argument("--from-har", dest="from_har", default=None)
         parser.add_argument("--diff-runs", dest="diff_runs", default=None)
+        parser.add_argument("--wait", action="store_true", help="Capture without interactive stdin")
+        parser.add_argument("--duration", type=float, default=None, help="Capture for this many seconds")
         parser.add_argument("--json", action="store_true", dest="json_output")
         args = parser.parse_args(rest)
         from fmu.headlessify import execute_http_tier1, save_adapter
@@ -1338,10 +1340,13 @@ def _run_site_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
                 try:
                     sys.stderr.write(f'Learning network on Agent tab "{tab_id}". Press Enter to stop capture...\n')
                     sys.stderr.flush()
-                    try:
-                        input()
-                    except (EOFError, KeyboardInterrupt):
-                        pass
+                    if args.duration is not None:
+                        time.sleep(max(0.0, args.duration))
+                    elif not args.wait and sys.stdin.isatty():
+                        try:
+                            input()
+                        except (EOFError, KeyboardInterrupt):
+                            pass
                     stopped = json.loads(
                         execute_via_daemon({"headlessify": {"op": "stopCapture", "tabId": tab_id, "closeTab": True}}, entry)
                     )
@@ -1412,7 +1417,16 @@ def _run_site_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
         try:
             if os.environ.get("FMU_HOME") or os.environ.get("FMU_SITES_DIR"):
                 from fmu.site_compiler import heal_site
-                result = heal_site(site_name, action_name, args=heal_args)
+                from fmu.headlessify import execute_http_tier1
+                # Keep the same drift-heal callback contract as daemon mode
+                # when custom site storage forces local execution.
+                result = heal_site(
+                    site_name,
+                    action_name,
+                    args=heal_args,
+                    rescan_fetch_fn=lambda u: execute_http_tier1(u, method="GET", timeout_s=10.0),
+                    rerecord=lambda: {},
+                )
             else:
                 request = {"headlessify": {"op": "heal", "domain": site_name}}
                 if action_name:
@@ -1815,6 +1829,8 @@ def _run_headlessify_cli(argv: list[str], *, bin_path: Path | None = None) -> in
         p.add_argument("--out", default=None, help="Optional path to save captured trace JSONL")
         p.add_argument("--no-save", action="store_true")
         p.add_argument("--allow-sensitive", action="store_true")
+        p.add_argument("--wait", action="store_true", help="Capture without waiting for interactive stdin")
+        p.add_argument("--duration", type=float, default=None, help="Capture for this many seconds")
         p.add_argument("--json", action="store_true", dest="json_output")
         args = p.parse_args(rest)
         start_spec: dict[str, Any] = {"op": "startCapture", "mode": args.mode}
@@ -1835,10 +1851,13 @@ def _run_headlessify_cli(argv: list[str], *, bin_path: Path | None = None) -> in
         tab_id = str(started.get("tabId") or "t1")
         sys.stderr.write(f'Watching network on tab "{tab_id}". Perform the workflow in Chrome, then press Enter to stop...\n')
         sys.stderr.flush()
-        try:
-            input()
-        except (EOFError, KeyboardInterrupt):
-            pass
+        if args.duration is not None:
+            time.sleep(max(0.0, args.duration))
+        elif not args.wait and sys.stdin.isatty() and args.mode != "headless":
+            try:
+                input()
+            except (EOFError, KeyboardInterrupt):
+                pass
         stopped_raw = execute_via_daemon({"headlessify": {"op": "stopCapture", "tabId": tab_id}}, entry)
         stopped = json.loads(stopped_raw)
         records = stopped.get("records") or []

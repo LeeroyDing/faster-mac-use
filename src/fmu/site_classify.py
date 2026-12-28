@@ -105,6 +105,13 @@ _LOGIN_WALL_RE = re.compile(
     re.I,
 )
 
+_GENERIC_BLOCK_RE = re.compile(
+    r"bot detection|bot block|request blocked|access blocked|you have been blocked|"
+    r"network security|security check|web application firewall|waf|forbidden|"
+    r"automated requests|unusual traffic|please enable javascript",
+    re.I | re.S,
+)
+
 _RATE_LIMIT_BODY_RE = re.compile(
     r"rate limit|too many requests|throttl|quota exceeded|slow down|retry after|访问过于频繁|请求过于频繁",
     re.I,
@@ -312,6 +319,19 @@ def classify_response(
             recovery=RECOVERY_ROUTES["consent_wall"],
             should_heal=False,
         )
+
+    # A JSON endpoint returning a large HTML block page is a bot/WAF failure,
+    # even when the vendor does not expose a recognizable signature. Do not
+    # send these responses down the login/autofill recovery route.
+    if status == 403 and payload is None and ("html" in ct or "<html" in text[:512].lower()):
+        sample = text[:16384]
+        if _GENERIC_BLOCK_RE.search(sample) or expected_ct == "json":
+            return FailureClassification(
+                category="waf_challenge",
+                reason="Generic HTML bot-block/WAF response returned for API request",
+                recovery=RECOVERY_ROUTES["waf_challenge"],
+                should_heal=False,
+            )
 
     # 4. Auth required (401/403 without WAF, or HTML login redirect/form)
     if status == 401 or (status == 403 and waf_vendor is None):

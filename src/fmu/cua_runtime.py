@@ -5325,7 +5325,11 @@ class FasterMacUseRuntime:
                 }
                 if spec.get("ephemeral"):
                     tab_opts["ephemeral"] = True
-                th = agent_s.cua.createBrowserTab(mode, str(spec["url"]), tab_opts)
+                # Create an about:blank tab and attach CDP capture before the
+                # first navigation. Starting on the target URL loses the
+                # initial document XHR/fetch traffic.
+                target_url = str(spec["url"])
+                th = agent_s.cua.createBrowserTab(mode, "about:blank", tab_opts)
                 tab_ref = th.tab_id
             elif tab_ref and str(tab_ref).isdigit():
                 agent_s = self._get_agent_session("default")
@@ -5334,6 +5338,9 @@ class FasterMacUseRuntime:
             if not tab_ref:
                 return json.dumps({"ok": False, "error": "startCapture requires 'tabId' or 'url'"})
             res = self.browser.start_network_capture(str(tab_ref), spec)
+            if spec.get("url") and not spec.get("tabId") and not spec.get("tab"):
+                agent_s = self._get_agent_session("default")
+                agent_s.cua.getTab(str(tab_ref)).goto(target_url).diff()
             return json.dumps(res, ensure_ascii=False)
 
         if op in ("stopcapture", "stop_capture"):
@@ -5344,7 +5351,7 @@ class FasterMacUseRuntime:
                 res = self.browser.stop_network_capture(tab_ref)
             finally:
                 if spec.get("closeTab"):
-                    self.browser.close_tab(tab_ref)
+                    self.browser.close_tab(tab_ref, force=True)
             return json.dumps(res, ensure_ascii=False)
 
         return json.dumps({"ok": False, "error": f"Unknown headlessify op: {op}"})

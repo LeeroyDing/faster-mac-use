@@ -6,6 +6,7 @@ from __future__ import annotations
 import base64
 from collections import defaultdict
 import hashlib
+import inspect
 import json
 from pathlib import Path
 import re
@@ -17,6 +18,7 @@ from fmu import site_codec
 
 # Only protocol constants have defaults. Even an invariant search term is private.
 _COUNTS = {"offset", "page", "pn", "page_num", "first", "limit", "size", "ps", "pagesize", "page_size", "per_page", "skip"}
+_SEARCH_KEYS = {"q", "query", "search", "keyword", "search_query", "searchterm"}
 _CURSORS = {"cursor", "after", "next_cursor", "end_cursor"}
 _CURSOR_KEY_RE = re.compile(r"(?:next|cursor|after|token|continu|endcursor|nextcursor|pagetoken|scroll)", re.I)
 _TOTAL_KEY_RE = re.compile(r"^(?:total|total_?count|total_?results|count|nbhits|total_?items)$", re.I)
@@ -122,6 +124,8 @@ def _action(group, path, hints, sample_args):
     read = method in {"GET", "HEAD"} or (
         method == "POST" and (graphql or op_read) and not re.search(r"\b(mutation|subscription)\b", str(query or ""))
     )
+    if method == "POST" and isinstance(body, dict) and any(key in body for key in ("requests", "indexName", "params", "search", "searchQuery")):
+        read = True
     auth = first["auth"]
     kind = auth["kind"]
     descriptor = {"kind": kind}
@@ -131,8 +135,12 @@ def _action(group, path, hints, sample_args):
     request = {"method": method, "url": f"{parsed.scheme}://{parsed.netloc}{path}", "auth": descriptor}
     if "json" in first["safe_headers"].get("content-type", ""):
         request["headers"] = {"Content-Type": "application/json"}
-    if first["safe_headers"].get("x-requested-with") == "XMLHttpRequest":
-        request.setdefault("headers", {})["X-Requested-With"] = "XMLHttpRequest"
+    for header_name in ("accept", "accept-language"):
+        value = first["safe_headers"].get(header_name)
+        if value:
+            request.setdefault("headers", {})[header_name.title() if header_name != "accept-language" else "Accept-Language"] = value
+    if first["safe_headers"].get("x-requested-with"):
+        request.setdefault("headers", {})["X-Requested-With"] = first["safe_headers"]["x-requested-with"]
 
     def variable(key, values, parent=""):
         _field(key)
@@ -160,6 +168,8 @@ def _action(group, path, hints, sample_args):
                 if key_lower == "offset" and len(values) > 1 and isinstance(values[1], int) and values[1] > value:
                     pagination["step"] = values[1] - value
         elif isinstance(value, bool) and all(v == value for v in values) and not _PRIVATE.search(key):
+            spec.update(default=value, required=False)
+        elif key_lower in _SEARCH_KEYS and isinstance(value, str) and value and not _PRIVATE.search(key):
             spec.update(default=value, required=False)
         return "{{" + key + "}}"
 
@@ -383,6 +393,13 @@ def heal_site(
     updated_actions = dict(adapter["actions"])
     changed = False
     commit_reasons: list[str] = []
+
+    def invoke_rerecord(callback, domain_name: str, action_name: str):
+        """Call legacy two-argument and current zero-argument rerecord hooks."""
+        params = inspect.signature(callback).parameters
+        positional = [p for p in params.values() if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
+        has_varargs = any(p.kind == p.VAR_POSITIONAL for p in params.values())
+        return callback(domain_name, action_name) if has_varargs or len(positional) >= 2 else callback()
     for key, spec in adapter["actions"].items():
         if (action and key != action) or spec.get("side_effect") != "read":
             continue
@@ -418,7 +435,7 @@ def heal_site(
                     }
                     continue
             if result.get("drift_detected") and callable(rerecord):
-                replacement = rerecord(domain, key)
+                replacement = invoke_rerecord(rerecord, domain, key)
                 if isinstance(replacement, dict) and replacement.get("became_write"):
                     failed[key] = replacement.get("reason") or "Endpoint became a mutating write"
                     diagnostics[key] = {"became_write": True, "prior_preserved": True}
@@ -493,7 +510,7 @@ def heal_site(
                     }
                     continue
             if callable(rerecord):
-                rec = rerecord()
+                rec = invoke_rerecord(rerecord, domain, key)
                 if isinstance(rec, dict) and rec.get("became_write"):
                     failed[key] = rec.get("reason") or "Endpoint became a mutating write"
                     diagnostics[key] = {**diag, "became_write": True}
@@ -682,7 +699,7 @@ def verify_holdout(
         return {"ok": False, "classification": clf.to_dict(), "status": status, "reason": clf.reason}
 
     # Check that output isn't frozen to an identical constant payload if holdout args differ
-    changed_from_prior = not prior_payloads or any(payload != p for p in prior_payloads)
+    changed_from_prior = not prior_payloads or all(payload != p for p in prior_payloads)
     return {
         "ok": True,
         "status": status,
