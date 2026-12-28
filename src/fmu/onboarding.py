@@ -41,7 +41,7 @@ from fmu.permissions import (
 
 
 STAR_HINT_LINE = (
-    "★ Saved you a focus steal? Star & grab 186 site recipes: "
+    "★ First verified bench: 0 tabs, 0 cookies. If fmu saved you time, star it: "
     "https://github.com/lifan-builds/faster-mac-use"
 )
 _STAR_HINT_SUPPRESS_ENVS = (
@@ -61,7 +61,10 @@ def maybe_print_star_hint(
     is_json: bool = False,
     dry_run: bool = False,
 ) -> bool:
-    """Print a one-time GitHub star hint only on interactive human TTY runs."""
+    """Print a once-per-machine GitHub star hint to stderr, only on interactive human TTY runs.
+
+    Called solely after the first verified `fmu bench`; stdout stays untouched.
+    """
     if is_json or dry_run:
         return False
     if any(
@@ -83,7 +86,7 @@ def maybe_print_star_hint(
         marker.write_text(f"{__version__}\n", encoding="utf-8")
     except OSError:
         return False
-    print(STAR_HINT_LINE)
+    print(STAR_HINT_LINE, file=sys.stderr)
     return True
 
 
@@ -856,8 +859,6 @@ def _doctor(entry: Path, args: argparse.Namespace) -> int:
             "Skills and plugins  "
             + (", ".join(report["setup"]) or "none detected · fmu setup --all")
         )
-        if ok:
-            maybe_print_star_hint(home=home, is_json=False)
     return 0 if ok else 1
 
 

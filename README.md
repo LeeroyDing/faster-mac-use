@@ -24,6 +24,8 @@ fmu bench hn-algolia front_page
 
 [![Real 1×-speed Mac split-screen capture: live coding on the left while fmu drives signed-in Chrome and native macOS apps in the background with 0.0 px cursor drift](https://raw.githubusercontent.com/lifan-builds/faster-mac-use/main/docs/assets/fmu-background.webp)](https://clifan.com/faster-mac-use/)
 
+**[⭐ Star on GitHub](https://github.com/lifan-builds/faster-mac-use)** if `fmu` saves you a focus steal. It is the cheapest way to help other agent builders find it.
+
 > Local-tool AGPL note: running `fmu` locally as a CLI or MCP server [does not apply AGPL to your proprietary code](https://www.gnu.org/licenses/agpl-3.0.html#section2). Top-level [`skills/`](skills/), [`sites/*.yaml`](sites/), and the [`npx` launcher](npm/faster-mac-use/) are **MIT** and exempt from `CLA.md`.
 
 - **Zero intrusion** — Outbound Chrome MV3 `"Agent"` tab groups + warm Swift `AXObserver` daemon. Across [five workloads](#benchmarks), we measured **0.0 px cursor drift and zero focus steals** with **zero Chrome 144 consent popups**.

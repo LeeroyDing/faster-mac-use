@@ -24,6 +24,8 @@ fmu bench hn-algolia front_page
 
 [![1× 原速 Mac 实屏录制：左侧前台实时编码，右侧后台驱动已登录 Chrome 与原生 Mac 应用，鼠标偏移 0.0 px](https://raw.githubusercontent.com/lifan-builds/faster-mac-use/main/docs/assets/fmu-background.webp)](https://clifan.com/faster-mac-use/)
 
+**[⭐ 在 GitHub 上点 Star](https://github.com/lifan-builds/faster-mac-use)**：如果 `fmu` 帮你省掉了一次抢焦点，点个 Star 能让更多 Agent 开发者发现它。
+
 > 协议说明：仅在本机把 `fmu` 当作 CLI 或 MCP 服务使用，[不会让你的私有代码受 AGPL 约束](https://www.gnu.org/licenses/agpl-3.0.html#section2)。顶层 [`skills/`](skills/)、[`sites/*.yaml`](sites/) 与 [`npx` 启动器](npm/faster-mac-use/) 均按 **MIT** 授权且**免签 CLA**。
 
 - **真后台零打扰** — Chrome MV3 主动桥接后台 `"Agent"` 标签组（Chrome 144 零远程调试弹窗）+ Swift `AXObserver` 守护进程。[五组实测](benchmarks/results/latest_benchmark.md)中鼠标偏移 **0.0 px**、焦点切换 **0 次**。
