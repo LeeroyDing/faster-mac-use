@@ -4,11 +4,17 @@
 
 [![PyPI](https://img.shields.io/pypi/v/faster-mac-use)](https://pypi.org/project/faster-mac-use/) [![Downloads](https://img.shields.io/pypi/dm/faster-mac-use)](https://pypi.org/project/faster-mac-use/) [![GitHub stars](https://img.shields.io/github/stars/lifan-builds/faster-mac-use?style=flat)](https://github.com/lifan-builds/faster-mac-use/stargazers) [![Glama Score](https://glama.ai/mcp/servers/lifan-builds/faster-mac-use/badges/score.svg)](https://glama.ai/mcp/servers/lifan-builds/faster-mac-use) ![Python](https://img.shields.io/badge/python-3.10%2B-blue) ![macOS](https://img.shields.io/badge/platform-macOS-lightgrey)
 
-**Drive signed-in Chrome, 171+ zero-tab site CLIs, and native macOS apps in the background while you keep typing — 0.0 px cursor drift, 0 Chrome 144 popups, 78%–94% fewer tokens.**
+**FMU × Site2CLI × Agent Autofill** — run a 16-site starter pack as zero-tab CLIs, reuse saved sign-ins safely, and drive Chrome or native macOS in the background while you keep typing.
 
 ```sh
 npx skills add lifan-builds/faster-mac-use   # 4 MIT agent skills for Claude Code, Cursor, Codex, OpenClaw
 uvx faster-mac-use mcp                       # start stdio MCP server (or: brew install lifan-builds/tap/fmu)
+```
+
+```sh
+fmu site install --pack starter  # 16 public adapters, bundled for offline install
+fmu learn https://example.com/api/items.json
+fmu bench hn-algolia front_page
 ```
 
 > **Copy Prompt for Claude Code / Cursor / Codex / Any Agent:**

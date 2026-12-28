@@ -24,7 +24,7 @@ _METRICS = {"number", "priority", "count", "total", "unread", "read", "at", "lik
             "all", "liked", "notification_type", "unread_notifications", "unread_high_priority_notifications"}
 
 
-def compile_har(path, *, name=None, url=None):
+def compile_har(path, *, name=None, url=None, observations=None):
     har = json.loads(Path(path).expanduser().read_text(encoding="utf-8"))
     if not isinstance(har, dict) or not isinstance(har.get("log"), dict) or not isinstance(har["log"].get("entries"), list):
         raise ValueError("HAR requires log.entries")
@@ -36,12 +36,12 @@ def compile_har(path, *, name=None, url=None):
         if text and content.get("encoding") == "base64":
             text = base64.b64decode(text, validate=True).decode("utf-8", errors="replace")
         events.append({
-            "url": request["url"], "method": request["method"], "status": response["status"],
+            "url": request["url"], "method": request["method"], "status": response["status"], "ms": entry.get("time"),
             "request_headers": {h["name"]: h["value"] for h in request.get("headers", [])},
             "request_body": request.get("postData", {}).get("text"), "response_body": text,
             "mime_type": content.get("mimeType", ""), "resource_type": "fetch",
         })
-    return compile_samples(events, name=name, url=url)
+    return compile_samples(events, name=name, url=url, observations=observations)
 
 
 def _field(key):
@@ -203,7 +203,7 @@ def _action(group, path, hints, sample_args):
     return action
 
 
-def compile_samples(events, *, name=None, url=None, ui_actions=(), sample_args=None, allow_sensitive=False):
+def compile_samples(events, *, name=None, url=None, ui_actions=(), sample_args=None, allow_sensitive=False, observations=None):
     if name and hf.site_slug(name) != name:
         raise ValueError("Use a lowercase site name with letters, digits and hyphens")
     hints = {str(v) for a in ui_actions for v in (a.get("input_values") or [])}
@@ -230,6 +230,12 @@ def compile_samples(events, *, name=None, url=None, ui_actions=(), sample_args=N
             index += 1
             key = f"{stem}_{index}"
         site["actions"][key] = action
+        if observations is not None:
+            data = project(rows[0]["response_json"], action["extract"], {})
+            observations[host, key] = {
+                "ms": rows[0]["ms"],
+                "est_tokens": max(1, (len(json.dumps(data, ensure_ascii=False)) + 3) // 4),
+            }
     if name and len(sites) > 1:
         raise ValueError("Name one API host at a time")
     for site in sites.values():
@@ -346,7 +352,7 @@ def heal_site(site, action=None, *, sites_dir=None, args=None, probe=None, relog
             result = probe(key, spec)
             level = "L2"
             if int(result.get("status") or 0) in (401, 403) and callable(relogin):
-                login = relogin(domain, key)
+                login = relogin(req_url)
                 if login is True or (isinstance(login, dict) and login.get("ok")):
                     result = probe(key, spec)
                     level = "L1"

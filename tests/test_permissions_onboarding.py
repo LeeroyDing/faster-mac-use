@@ -515,7 +515,7 @@ def test_onboard_cli_task_first_and_json(capsys, tmp_path, monkeypatch):
     rc = onboarding.run_onboarding("onboard", ["--json"], Path("fmu"))
     assert rc == 0
     payload = json.loads(capsys.readouterr().out)
-    assert [t["id"] for t in payload["tasks"]] == ["web", "chrome", "native", "capture"]
+    assert [t["id"] for t in payload["tasks"]] == ["site", "web", "chrome", "native", "capture"]
     assert any("Apple Events" in g["title"] for g in payload["scope_guarantees"])
 
 

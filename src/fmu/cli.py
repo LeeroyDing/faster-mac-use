@@ -640,13 +640,13 @@ def _serve_mcp_loop(bin_path: Path | None) -> None:
                 sys.stdout.flush()
                 continue
             tool_name = params.get("name")
-            if not isinstance(tool_name, str) or tool_name not in ("cua", "report_issue"):
+            if not isinstance(tool_name, str) or tool_name not in ("cua", "report_issue", "site_list", "site_call"):
                 resp = {
                     "jsonrpc": "2.0",
                     "id": mid,
                     "error": {
                         "code": -32602,
-                        "message": f"Unknown tool: {tool_name!r} (expected 'cua' or 'report_issue')",
+                        "message": f"Unknown tool: {tool_name!r} (expected 'cua', 'site_list', 'site_call' or 'report_issue')",
                     },
                 }
                 sys.stdout.write(json.dumps(resp) + "\n")
@@ -676,6 +676,16 @@ def _serve_mcp_loop(bin_path: Path | None) -> None:
                 except IssueReportValidationError as exc:
                     text = json.dumps(exc.to_dict(), ensure_ascii=False)
                     is_err = True
+            elif tool_name in ("site_list", "site_call"):
+                from fmu.site_mcp import call_tool
+
+                try:
+                    site_res = call_tool(tool_name, args)
+                    text = json.dumps(site_res, ensure_ascii=False)
+                    is_err = isinstance(site_res, dict) and site_res.get("ok") is False
+                except (ValueError, OSError) as exc:
+                    text = json.dumps({"ok": False, "error": str(exc)})
+                    is_err = True
             else:
                 try:
                     text = execute_traced(args, lambda r: execute_via_daemon(r, entry))
@@ -701,47 +711,59 @@ def _serve_mcp_loop(bin_path: Path | None) -> None:
 
 
 USAGE_TEXT = """Usage:
-  fmu annotate --clear [--app NAME | --session ID]   Clear marks on the native HUD or an open tab
+
+Site2CLI (0-tab)
+  fmu site install --pack starter|dev|cn|all   Install the 16-site starter pack offline from the wheel
+  fmu site <slug> [action] [--arg NAME VALUE]  Run an installed site CLI (0 tabs, 0 cookies stored)
+  fmu site list|show|search|install|share|export|import|delete   Manage site adapters
+  fmu site heal           Recheck read actions after drift
+  fmu site mcp            Serve only site_list/site_call over stdio (`fmu mcp` already includes them)
+  fmu learn <url>         Capture a workflow or compile a HAR into a local Site2CLI adapter
+  fmu bench <site> [action] [--arg k v] [--runs 3] [--json|--markdown|--svg out.svg]
+                          Prove speed, tokens, 0 tabs and 0 cookies vs real Browser-DOM and Vision baselines
+  fmu opencli ...         Run any of 171+ jackwener/OpenCLI adapters over FMU's existing MV3 extension (0 extra extension/daemon)
+  fmu headlessify ...     Inspect network traffic (watch|probe|analyze)
+
+Browser & Chrome
   fmu open URL [--headless | --chrome]   Open a background tab (headless by default)
   fmu snapshot [-i]       Show the tab's @uids (alias: snap, -i for controls only)
   fmu click TARGET        Click an @uid or label
   fmu fill TARGET VALUE   Fill a field by @uid or label
   fmu diff                Show changes since the last action or snapshot
   fmu close               Close the shell tab, leaving user tabs alone
-  fmu app APP click TARGET [TARGET ...]  Click native controls in sequence
-  fmu doctor [--task T] [--json] [--fix] Check local components and permissions
-  fmu onboard [--task T | --web]         Task-first onboarding CLI or local /setup workbench
   fmu extension install   Set up the Chrome bridge in ~/.fmu/extension
   fmu repl [CODE|-|@FILE] Run Python inline, from stdin, or from a UTF-8 file
   fmu '<json>'            Execute a web, macOS AX, REPL, or parallel CUA request
-  fmu mcp                 Run as an MCP stdio server
-  fmu setup [flags]       Install the bundled browser-routing skill & Antigravity plugin (--antigravity|--claude|--codex|--cursor|--dsh|--skill-only|--all|--with-autofill)
-  fmu learn <url>         Capture a workflow or compile a HAR into a local Site2CLI adapter
-  fmu site ...            Search, install, share, inspect or run site adapters
-  fmu site mcp            Serve site adapters over stdio
-  fmu site heal           Recheck read actions after drift
-  fmu opencli ...         Run any of 171+ jackwener/OpenCLI adapters over FMU's existing MV3 extension (0 extra extension/daemon)
-  fmu headlessify ...     Inspect network traffic (watch|probe|analyze)
   fmu autofill-plan ...   Extract 1-turn Agent Autofill field metadata, @uid locators, OTP handoff & confirmation gate (--url|--tab|--snapshot|--html)
-  fmu report-issue ...    Draft or submit a sanitized GitHub issue (--category --title --description [--confirmed-by-user] [--json])
-  fmu update [flags]      Check for updates or upgrade fmu and resync installed skills/plugins (--check|--json|--no-setup)
-  fmu --status [--json]   Show macOS menu bar, daemon & update status
-  fmu --highlight         Flash neon highlight border around active target window on screen
-  fmu --stop              Immediately stop active fmu agent work (same as menu bar Stop)
-  fmu --resume            Clear user stop latch and resume fmu (same as menu bar Resume)
-  fmu --live-view on|off  Show or permanently hide the floating Live View monitor (saved in ~/.fmu/prefs.json)
-  fmu --perf [days]       Summarize recent fmu performance & error logs (~/.fmu/logs)
-  fmu --perf --clear      Remove all recorded fmu session/perf logs (~/.fmu/logs/perf-*.jsonl)
-  fmu --cleanup-tabs [--dry-run] [--force]
-                          Sweep safe stale/idle agent tabs (or inspect classification with --dry-run)
-  fmu --reopen-tab [idx]  Reopen a recently auto-reaped agent tab (default: most recent)
   fmu tabs status [--json]
                           Count human vs FMU-opened tabs and list idle/orphaned agent tabs
   fmu tabs cleanup [--dry-run] [--idle-minutes N] [--orphans-only] [--json]
                           Close idle/orphaned FMU-opened tabs only (human tabs are never touched)
+  fmu --cleanup-tabs [--dry-run] [--force]
+                          Sweep safe stale/idle agent tabs (or inspect classification with --dry-run)
+  fmu --reopen-tab [idx]  Reopen a recently auto-reaped agent tab (default: most recent)
   fmu replay <trace.jsonl> [-o out.html|out.svg]
                           Render an FMU_TRACE=<file> (or perf log) run as an HTML/animated-SVG replay
                           with @uid bounds, +/~/- diff counts, and per-step ms HUD
+
+Native macOS
+  fmu app APP click TARGET [TARGET ...]  Click native controls in sequence
+  fmu annotate --clear [--app NAME | --session ID]   Clear marks on the native HUD or an open tab
+  fmu --highlight         Flash neon highlight border around active target window on screen
+  fmu --live-view on|off  Show or permanently hide the floating Live View monitor (saved in ~/.fmu/prefs.json)
+  fmu --stop              Immediately stop active fmu agent work (same as menu bar Stop)
+  fmu --resume            Clear user stop latch and resume fmu (same as menu bar Resume)
+
+Setup & Diagnostics
+  fmu doctor [--task T] [--json] [--fix] Check local components and permissions (includes the Site2CLI row)
+  fmu onboard [--task T | --web]         Task-first onboarding CLI or local /setup workbench (Site2CLI is card #1)
+  fmu setup [flags]       Install the bundled browser-routing + website-to-cli skills & Antigravity plugin (--antigravity|--claude|--codex|--cursor|--dsh|--skill-only|--all|--with-autofill)
+  fmu mcp                 Run as an MCP stdio server (cua, site_list, site_call, report_issue)
+  fmu report-issue ...    Draft or submit a sanitized GitHub issue (--category --title --description [--confirmed-by-user] [--json])
+  fmu update [flags]      Check for updates or upgrade fmu and resync installed skills/plugins (--check|--json|--no-setup)
+  fmu --status [--json]   Show macOS menu bar, daemon & update status
+  fmu --perf [days]       Summarize recent fmu performance & error logs (~/.fmu/logs)
+  fmu --perf --clear      Remove all recorded fmu session/perf logs (~/.fmu/logs/perf-*.jsonl)
   fmu --reset             Reset warm browser & macOS AX daemon state
   fmu --shutdown          Stop background runtime daemon
   fmu --daemon [sock]     Run the warm runtime socket daemon
@@ -769,6 +791,8 @@ def _should_emit_tty_update_notice(argv: list[str]) -> bool:
         "--autofill-plan",
         "learn",
         "--learn",
+        "bench",
+        "--bench",
         "site",
         "--site",
         "opencli",
@@ -1122,7 +1146,7 @@ def _run_site_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
         "Usage:\n"
         "  fmu learn <url> [--name NAME] [--from-har FILE] [--json]\n"
         "  fmu site search [query] [--registry file|url] [--json]\n"
-        "  fmu site install <slug> [--registry file|url] [--sites-dir dir] [--force] [--json]\n"
+        "  fmu site install <slug> | --pack starter|dev|cn|all [--registry file|url] [--sites-dir dir] [--force] [--json]\n"
         "  fmu site share <slug> [--sites-dir dir] [--out dir] [--json]\n"
         "  fmu site list [--json]\n"
         "  fmu site show <site> [--json]\n"
@@ -1132,6 +1156,7 @@ def _run_site_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
         "  fmu site delete <site>\n"
         "  fmu site mcp [--sites SITE ...]\n"
         "  fmu site heal <site> [action] [--json]\n"
+        "  fmu bench <site> [action] [--arg NAME VALUE ...] [--runs 3] [--json] [--markdown] [--svg out.svg]\n"
     )
     if not argv or argv[0] in ("-h", "--help", "help"):
         sys.stdout.write(usage)
@@ -1153,6 +1178,12 @@ def _run_site_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
             sys.stdout.write(json.dumps(items, ensure_ascii=False, indent=2) + "\n")
             return 0
         sys.stdout.write(f"# fmu-sites count={len(items)}\n")
+        if not items:
+            sys.stdout.write(
+                "No site adapters installed yet. Start with the 16-site pack (works offline):\n"
+                "  fmu site install --pack starter\n"
+                "Then try: fmu site hn-algolia front_page   |   fmu bench hn-algolia front_page\n"
+            )
         for a in items:
             acts = sorted((a.get("actions") or {}).keys())
             auto_tag = " auto" if a.get("auto_learned") else ""
@@ -1219,8 +1250,9 @@ def _run_site_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
         from fmu.headlessify import execute_http_tier1, save_adapter
         from fmu.site_compiler import compile_har, compile_samples
 
+        observations = {}
         if args.from_har:
-            compiled = compile_har(args.from_har, name=args.name)
+            compiled = compile_har(args.from_har, name=args.name, observations=observations)
         else:
             # Fast zero-tab path when URL is already a direct JSON endpoint (T1 HTTP -> T2 MV3 bgFetch).
             entry = bin_path if (bin_path and bin_path.is_file()) else Path(__file__).resolve()
@@ -1233,7 +1265,7 @@ def _run_site_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
                     "status": int(t1.get("status") or 200),
                     "mime_type": str(t1.get("contentType") or "application/json"),
                     "resource_type": "fetch",
-                    "response_json": t1["json"],
+                    "response_json": t1["json"], "ms": t1.get("ms"),
                 }
             elif can_connect_runtime_daemon():
                 try:
@@ -1248,10 +1280,10 @@ def _run_site_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
                         "mime_type": str(t2.get("contentType") or "application/json"),
                         "resource_type": "fetch",
                         "request_headers": {"Cookie": "chrome_session=1"},
-                        "response_json": t2["json"],
+                        "response_json": t2["json"], "ms": t2.get("ms"),
                     }
             if direct_event is not None:
-                compiled = compile_samples([direct_event], name=args.name, url=args.url)
+                compiled = compile_samples([direct_event], name=args.name, url=args.url, observations=observations)
             else:
                 # Capture in an isolated ephemeral Agent tab and always close it cleanly.
                 started = json.loads(
@@ -1280,7 +1312,7 @@ def _run_site_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
                     stopped.get("records") or [],
                     name=args.name,
                     url=args.url,
-                    ui_actions=stopped.get("actions") or [],
+                    ui_actions=stopped.get("actions") or [], observations=observations,
                 )
         saved = [str(save_adapter(adapter, merge=True)) for adapter in compiled.values()]
         result = {
@@ -1293,7 +1325,14 @@ def _run_site_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
                 for action in (adapter.get("actions") or {}).values()
             ),
         }
-        sys.stdout.write((json.dumps(result, ensure_ascii=False, indent=2) if args.json_output else f"# fmu-learn sites={len(saved)} saved={json.dumps(saved)}") + "\n")
+        from fmu.site_bench import describe_learned, render_learned
+
+        summary = describe_learned(compiled, observations)
+        result.update(learned=summary["sites"], security=summary["security"], next=summary["next"])
+        if args.json_output:
+            sys.stdout.write(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
+        else:
+            sys.stdout.write(f"# fmu-learn sites={len(saved)} saved={json.dumps(saved)}\n{render_learned(summary)}\n")
         return 0 if saved else 1
 
     if sub == "mcp":
@@ -1369,10 +1408,7 @@ def _run_site_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
             return 2
         site_name, action_name, flag_tokens = rest[0], rest[1], rest[2:]
     else:
-        if len(rest) < 1:
-            sys.stderr.write(usage)
-            return 2
-        if rest[0].startswith("--"):
+        if not rest or rest[0].startswith("--"):
             site_name, action_name, flag_tokens = sub, "auto", rest
         else:
             site_name, action_name, flag_tokens = sub, rest[0], rest[1:]
@@ -1384,7 +1420,7 @@ def _run_site_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
     custom_env = bool(os.environ.get("FMU_HOME") or os.environ.get("FMU_SITES_DIR"))
     use_daemon = (not custom_env) and can_connect_runtime_daemon()
     if not use_daemon:
-        from fmu.headlessify import _read_adapter_cached, load_adapter, run_site_action
+        from fmu.headlessify import _read_adapter_cached, load_adapter, run_site_action, select_default_read_action
 
         adapter = None
         if opts["adapter"]:
@@ -1394,6 +1430,8 @@ def _run_site_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
         else:
             adapter = load_adapter(site_name)
 
+        if adapter and action_name == "auto":
+            action_name = select_default_read_action(adapter) or "auto"
         tier = ""
         if adapter and isinstance((adapter.get("actions") or {}).get(action_name), dict):
             tier = str(adapter["actions"][action_name].get("tier") or "http").lower()
@@ -1459,6 +1497,10 @@ def _run_site_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
             if isinstance(result, str):
                 result = json.loads(result)
 
+    if result.get("hint") and not result.get("ok"):
+        sys.stderr.write(f"No site adapter for '{site_name}'. Install it with: {result['hint']}\n")
+        if result["hint"] != "fmu site install --pack starter":
+            sys.stderr.write("Or get the whole starter registry: fmu site install --pack starter\n")
     if opts["json"] or not result.get("ok"):
         sys.stdout.write(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
         return 0 if result.get("ok") else 1
@@ -1886,8 +1928,12 @@ def _dispatch_cli(bin_path: Path | None, *, help_requested: bool) -> int:
         return _run_autofill_plan_cli(args, bin_path=bin_path)
     if command in ("learn", "--learn"):
         return _run_site_cli(["learn", *args], bin_path=bin_path)
+    if command in ("bench", "--bench"):
+        from fmu.site_bench import run_bench_cli
+
+        return run_bench_cli(args)
     if command in ("site", "--site"):
-        if help_requested and sys.argv[2:3] in (["heal"], ["mcp"]):
+        if help_requested and sys.argv[2:3] in (["heal"], ["mcp"], ["search"], ["install"], ["share"]):
             args = [sys.argv[2], "--help"]
         return _run_site_cli(args, bin_path=bin_path)
     if command in ("opencli", "--opencli"):

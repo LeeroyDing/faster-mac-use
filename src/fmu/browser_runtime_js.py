@@ -167,11 +167,11 @@ _IFRAME_PROBE_JS = r"""(arg) => {
 }"""
 
 
-_FMU_RUNTIME_VERSION = "1.0.3"
+_FMU_RUNTIME_VERSION = "1.1.0"
 
 IN_PAGE_RUNTIME_JS = r"""
 (() => {
-  const FMU_RUNTIME_VERSION = "1.0.3";
+  const FMU_RUNTIME_VERSION = "1.1.0";
   if (window.__fmu && window.__fmu.version === FMU_RUNTIME_VERSION && window.__fmu.formTargets && window.__fmu.verify && window.__fmu.visualBatch && window.__fmu.prepareAutofill) return true;
 
   const store = window.__fmuStore || (window.__fmuStore = {

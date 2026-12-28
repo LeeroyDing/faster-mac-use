@@ -6463,7 +6463,13 @@ class BrowserEngine:
                     if verified_acts or any(a.get("compiled") for a in h_adapter["actions"].values()):
                         header += f' site_cli="fmu site show {h_adapter["site"]}"'
                 elif first_lookup and key[0] and not is_sensitive_host(key[0]):
-                    header += f' site_cli="fmu learn https://{key[0]}/"'
+                    from fmu.site_registry import bundled_install_slug
+
+                    bundled_slug = bundled_install_slug(key[0])
+                    if bundled_slug:
+                        header += f' site_available="fmu site install {bundled_slug}"'
+                    else:
+                        header += f' site_cli="fmu learn https://{key[0]}/"'
             except OSError:
                 pass
         if not compact_receipt and ((agent_id not in sess._documented_agents and not sess.documented) or req.get("showDocs")):

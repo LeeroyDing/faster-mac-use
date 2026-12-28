@@ -3,13 +3,31 @@
 """Chrome resources owned by a single site invocation."""
 from contextlib import contextmanager
 import json
+import shutil
 import subprocess
 from urllib.parse import urlparse
 
 
+def autofill_command(service, which=None):
+    """argv that serves Agent Autofill over stdio: the native `agent-autofill-rs`, else the `agent-autofill-server` launcher."""
+    which = which or shutil.which
+    native = which("agent-autofill-rs")
+    if native:
+        return [native, "serve", "--service", service, "--profile", "full"]
+    launcher = which("agent-autofill-server")
+    if launcher:
+        return [launcher, "--service", service]
+    raise FileNotFoundError("Agent Autofill is not installed: put agent-autofill-rs or agent-autofill-server on PATH")
+
+
+def autofill_installed(which=None):
+    which = which or shutil.which
+    return bool(which("agent-autofill-rs") or which("agent-autofill-server"))
+
+
 def _credential(origin, service):
     """Ask the paired Agent Autofill service for a single origin-bound delivery."""
-    with subprocess.Popen(["agent-autofill-rs", "serve", "--service", service, "--profile", "full"],
+    with subprocess.Popen(autofill_command(service),
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) as server:
         def call(index, tool, **kwargs):
             request = {"jsonrpc": "2.0", "id": index, "method": "tools/call", "params": {

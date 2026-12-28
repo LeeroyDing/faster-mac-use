@@ -24,6 +24,7 @@ import re
 import tempfile
 import threading
 import time
+import xml.etree.ElementTree as ET
 from typing import Any, Callable
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, parse_qsl, urlencode, urlparse, urlunparse
@@ -73,7 +74,7 @@ def _get_curl_session() -> Any:
         return None
     sess = getattr(_CURL_LOCAL, "session", None)
     if sess is None:
-        sess = _CURL_CFFI_MOD.Session(impersonate="chrome")
+        sess = _CURL_CFFI_MOD.Session(impersonate="chrome", discard_cookies=True)
         _CURL_LOCAL.session = sess
     return sess
 
@@ -689,6 +690,7 @@ def scrub_network_event(event: dict[str, Any]) -> dict[str, Any]:
     return {
         "ts": event.get("ts") or time.time(),
         "action_seq": event.get("action_seq"),
+        "ms": event.get("ms", event.get("duration_ms")),
         "method": method,
         "url": scrubbed_url,
         "host": normalize_domain(parsed.hostname),
@@ -1217,6 +1219,41 @@ def detect_soft_api_error(payload: Any) -> str | None:
     return None
 
 
+_ATOM_NS = {"a": "http://www.w3.org/2005/Atom", "os": "http://a9.com/-/spec/opensearch/1.1/"}
+
+
+def atom_to_json(text: str) -> dict[str, Any] | None:
+    """Project an Atom feed (arXiv API) into JSON so XML sources use the same extract/contract path."""
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError:
+        return None
+    if root.tag != "{http://www.w3.org/2005/Atom}feed":
+        return None
+
+    def _text(node: ET.Element, path: str) -> str:
+        found = node.find(path, _ATOM_NS)
+        return _WS_RE.sub(" ", found.text or "").strip() if found is not None else ""
+
+    entries = []
+    for entry in root.findall("a:entry", _ATOM_NS):
+        links = {link.get("rel") or "alternate": link.get("href") for link in entry.findall("a:link", _ATOM_NS)}
+        primary = entry.find("{http://arxiv.org/schemas/atom}primary_category")
+        entries.append({
+            "id": _text(entry, "a:id"),
+            "title": _text(entry, "a:title"),
+            "summary": _text(entry, "a:summary"),
+            "published": _text(entry, "a:published"),
+            "updated": _text(entry, "a:updated"),
+            "authors": [_text(author, "a:name") for author in entry.findall("a:author", _ATOM_NS)],
+            "link": links.get("alternate"),
+            "pdf": links.get("related"),
+            "category": primary.get("term") if primary is not None else None,
+        })
+    total = root.find("os:totalResults", _ATOM_NS)
+    return {"total_results": int(total.text) if total is not None and total.text else len(entries), "entries": entries}
+
+
 def verify_contract(status: int, payload: Any, contract: dict[str, Any] | None) -> tuple[bool, str]:
     if not contract:
         if not (200 <= status < 300):
@@ -1226,8 +1263,8 @@ def verify_contract(status: int, payload: Any, contract: dict[str, Any] | None) 
     expected_status = int(contract.get("status") or 200)
     if status != expected_status:
         return False, f"expected HTTP {expected_status}, got {status}"
-    if contract.get("content_type") == "json" and payload is None:
-        return False, "expected JSON payload, got non-JSON"
+    if contract.get("content_type") in ("json", "atom") and payload is None:
+        return False, f"expected {contract['content_type'].upper()} payload, got non-{contract['content_type'].upper()}"
     soft_err = detect_soft_api_error(payload)
     if soft_err:
         return False, soft_err
@@ -1317,7 +1354,7 @@ def execute_http_tier1(
                 "client": "curl_cffi",
                 "ms": round((time.perf_counter() - t0) * 1000.0, 2),
             }
-        except Exception as exc:
+        except _CURL_CFFI_MOD.RequestsError as exc:
             return {
                 "ok": False,
                 "status": 0,
@@ -1713,7 +1750,9 @@ def run_site_action(
 ) -> dict[str, Any]:
     adapter = _read_adapter_cached(Path(adapter_path).expanduser()) if adapter_path else load_adapter(site_or_domain, sites_dir=sites_dir)
     if not adapter:
-        return {"ok": False, "error": f"No site adapter found for '{site_or_domain}'"}
+        from fmu.site_registry import install_hint
+
+        return {"ok": False, "error": f"No site adapter found for '{site_or_domain}'", "hint": install_hint(site_or_domain)}
     if not action_name or action_name == "auto":
         picked = select_default_read_action(adapter)
         if picked:
@@ -1902,6 +1941,8 @@ def _run_site_action_once(adapter, action_name, args, *, tier, confirm_write, ra
         except ValueError:
             payload = None
 
+    if payload is None and (action.get("contract") or {}).get("content_type") == "atom":
+        payload = atom_to_json(str(res.get("body") or ""))
     ok_contract, reason = verify_contract(status, payload, action.get("contract"))
     if not ok_contract:
         drift_msg = "HTTP or schema mismatch" if action.get("compiled") else reason or str(res.get("error") or f"HTTP {status}")
@@ -1971,6 +2012,7 @@ def _run_site_action_once(adapter, action_name, args, *, tier, confirm_write, ra
         "tier": tier,
         "status": status,
         "ms": elapsed_ms,
+        "client": res.get("client", tier),
         "est_tokens": est_tokens,
         "_cursor": cursor,
         "data": data,

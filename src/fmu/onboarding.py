@@ -18,6 +18,7 @@ from urllib.parse import urlsplit
 
 from fmu import __version__
 from fmu.cli import DEFAULT_RUNTIME_SOCK, execute_via_daemon
+from fmu.site_browser import autofill_installed
 from fmu.permissions import (
     APPLE_EVENTS_NOTE,
     AX_SETTINGS_HINT,
@@ -37,6 +38,7 @@ from fmu.permissions import (
     detect_fmu_ax_parent,
     hosts_mismatch,
 )
+
 
 STAR_HINT_LINE = (
     "★ Saved you a focus steal? Star & grab 186 site recipes: "
@@ -168,6 +170,24 @@ def _resolve_fmu_ax_path_readonly() -> str:
             return str(path)
     which = shutil.which("fmu-ax")
     return which or str(candidates[0])
+
+
+def site2cli_status() -> dict[str, Any]:
+    """Read-only Site2CLI readiness: installed adapters, bundled starter pack and curl_cffi."""
+    from fmu.site_registry import bundled_index, load_index
+
+    custom = os.environ.get("FMU_SITES_DIR", "").strip()
+    fmu_home = Path(os.environ.get("FMU_HOME", "").strip() or Path.home() / ".fmu").expanduser()
+    sites = Path(custom).expanduser() if custom else fmu_home / "sites"
+    installed = sum(1 for p in sites.iterdir() if p.suffix in (".yaml", ".yml", ".json")) if sites.is_dir() else 0
+    entries, packs, _ = load_index(bundled_index())
+    return {
+        "installed": installed,
+        "bundled": len(entries),
+        "starter_pack": len(packs["starter"]),
+        "curl_cffi": find_spec("curl_cffi") is not None,
+        "sites_dir": str(sites),
+    }
 
 
 def collect_doctor_report(
@@ -734,13 +754,27 @@ def collect_doctor_report(
             detail=f"Skipped for --task {task} (no Playwright cold start).",
         )
 
+    if task in ("all", "site"):
+        site2cli = site2cli_status()
+        if site2cli["installed"]:
+            detail = (
+                f"{site2cli['installed']} adapters installed · {site2cli['bundled']} bundled · "
+                f"curl_cffi {'ok' if site2cli['curl_cffi'] else 'missing'} · try: fmu bench hn-algolia front_page"
+            )
+        else:
+            detail = (
+                f"0 installed · {site2cli['bundled']} bundled offline · "
+                f"curl_cffi {'ok' if site2cli['curl_cffi'] else 'missing'} · run: fmu site install --pack starter"
+            )
+        check("Site2CLI", site2cli["curl_cffi"] and bool(site2cli["installed"]), detail)
+
     targets = _detect_installed_setup_targets(resolved_home)
     installed = [
         name for name, ready in targets.items() if ready and name != "use_installed_bin"
     ]
     optional = {
         "curl_cffi": find_spec("curl_cffi") is not None,
-        "agent-autofill": bool(shutil.which("agent-autofill-server")),
+        "agent-autofill": autofill_installed(),
         "captcha-vision": vision_available(),
     }
     try:
@@ -754,6 +788,8 @@ def collect_doctor_report(
             ok = ok and checks["Accessibility"]["ok"]
         elif fix_target == "capture":
             ok = ok and checks["Screen Recording"]["ok"]
+    elif task == "site":
+        ok = site2cli["curl_cffi"]
     elif task == "web":
         ok = checks["Runtime"]["ok"] and checks["Headless Chromium"]["ok"]
     elif task == "chrome":
@@ -776,6 +812,8 @@ def collect_doctor_report(
         "optional": optional,
         "setup": installed,
     }
+    if task in ("all", "site"):
+        report["site2cli"] = site2cli
     if refresh_meta is not None:
         report["refresh"] = refresh_meta
     return report, ok
@@ -873,9 +911,9 @@ def _onboard_cli(
         except (OSError, ValueError):
             is_tty = False
         if not is_tty and input_fn is input:
-            print("\nRun `fmu onboard --task <web|chrome|native|capture>` or `fmu onboard --web`.")
+            print("\nRun `fmu onboard --task <site|web|chrome|native|capture>` or `fmu onboard --web`.")
             return 0
-        choice = input_fn("\nChoose a task [1-4, s, w, q] (default 1): ").strip().lower()
+        choice = input_fn("\nChoose a task [1-5, s, w, q] (default 1): ").strip().lower()
         if choice == "q":
             return 0
         if choice == "s":
@@ -892,8 +930,8 @@ def _onboard_cli(
                 port=int(getattr(args, "port", 0)),
                 open_browser=not bool(getattr(args, "no_open", False)),
             )
-        choice_map = {"": "web", "1": "web", "2": "chrome", "3": "native", "4": "capture"}
-        selected_task = choice_map.get(choice, choice if choice in ONBOARD_TASK_IDS else "web")
+        choice_map = {"": "site", "1": "site", "2": "web", "3": "chrome", "4": "native", "5": "capture"}
+        selected_task = choice_map.get(choice, choice if choice in ONBOARD_TASK_IDS else "site")
 
     report, ok = collect_doctor_report(entry, task=selected_task, fix=False)
     if getattr(args, "json", False):
@@ -913,6 +951,8 @@ def _onboard_cli(
             print("Next step: fmu doctor --task capture --fix --only capture --wait")
         elif selected_task == "chrome":
             print("Next step: fmu extension install")
+        elif selected_task == "site":
+            print("Next step: uv pip install curl-cffi (Site2CLI needs curl_cffi), then fmu site install --pack starter")
         elif selected_task == "web":
             print("Next step: uvx playwright install chromium")
     return 0 if ok else 1

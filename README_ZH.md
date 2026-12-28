@@ -4,11 +4,17 @@
 
 [![PyPI](https://img.shields.io/pypi/v/faster-mac-use)](https://pypi.org/project/faster-mac-use/) [![Downloads](https://img.shields.io/pypi/dm/faster-mac-use)](https://pypi.org/project/faster-mac-use/) [![GitHub stars](https://img.shields.io/github/stars/lifan-builds/faster-mac-use?style=flat)](https://github.com/lifan-builds/faster-mac-use/stargazers) [![Glama Score](https://glama.ai/mcp/servers/lifan-builds/faster-mac-use/badges/score.svg)](https://glama.ai/mcp/servers/lifan-builds/faster-mac-use)
 
-**后台驱动已登录 Chrome、171+ 零标签页站点 CLI 与原生 Mac 应用 — 你继续打字，鼠标 0.0 px 偏移、Chrome 144 零弹窗、Token 省 78%–94%。**
+**FMU × Site2CLI × Agent Autofill** —— 16 个公开站点直接变成零标签页 CLI，安全复用已保存登录，并在你继续打字时后台驱动 Chrome 和原生 Mac。
 
 ```sh
 npx skills add lifan-builds/faster-mac-use   # 一键安装 4 个 MIT Agent 技能（Claude Code / Cursor / Codex / OpenClaw）
 uvx faster-mac-use mcp                       # 直接启动 stdio MCP（或：brew install lifan-builds/tap/fmu）
+```
+
+```sh
+fmu site install --pack starter  # 16 个公开适配器，支持离线安装
+fmu learn https://example.com/api/items.json
+fmu bench hn-algolia front_page
 ```
 
 > **直接复制发给 Claude Code / Cursor / Codex / 任意 Agent：**

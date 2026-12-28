@@ -9,10 +9,9 @@ from pathlib import Path
 import sys
 from typing import Any, Callable
 
-TOOLS: list[dict[str, Any]] = [
-    {"name": "site_list", "description": "List available Site2CLI adapters", "inputSchema": {"type": "object", "properties": {"sites": {"type": "array", "items": {"type": "string"}}}}},
-    {"name": "site_call", "description": "Call a read-only Site2CLI action (auto-selects a verified GET/GraphQL read action when action is omitted)", "inputSchema": {"type": "object", "required": ["site"], "properties": {"site": {"type": "string"}, "action": {"type": "string"}, "args": {"type": "object"}, "pages": {"type": "integer", "minimum": 1}, "max_chars": {"type": "integer", "minimum": 1024, "maximum": 100000}}}},
-]
+from fmu.mcp_schema import SITE_CALL_TOOL_SCHEMA, SITE_LIST_TOOL_SCHEMA
+
+TOOLS: list[dict[str, Any]] = [SITE_LIST_TOOL_SCHEMA, SITE_CALL_TOOL_SCHEMA]
 
 
 def site_list(sites: list[str] | None = None) -> list[dict[str, Any]]:
@@ -43,6 +42,15 @@ def site_call(site: str, action: str = "", args: dict[str, Any] | None = None, *
     return run_site_action(site, action, args or {}, pages=pages, max_chars=max_chars)
 
 
+def call_tool(name: str, arguments: dict[str, Any], sites: list[str] | None = None) -> Any:
+    """Run one site tool. Shared by `fmu site mcp` and the unified `fmu mcp`."""
+    if name == "site_list":
+        return site_list(arguments.get("sites") or sites)
+    if name == "site_call":
+        return site_call(str(arguments.get("site") or ""), str(arguments.get("action") or ""), arguments.get("args"), pages=int(arguments.get("pages") or 1), max_chars=int(arguments.get("max_chars") or 16000))
+    raise ValueError(f"Unknown site MCP tool: {name}")
+
+
 def _result(request_id: Any, value: Any) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "id": request_id, "result": value}
 
@@ -66,12 +74,7 @@ def serve(read_line: Callable[[], str] = sys.stdin.readline, write_line: Callabl
         elif method == "tools/call":
             name = str(params.get("name") or "")
             arguments = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
-            if name == "site_list":
-                payload = site_list(arguments.get("sites") or sites)
-            elif name == "site_call":
-                payload = site_call(str(arguments.get("site") or ""), str(arguments.get("action") or ""), arguments.get("args"), pages=int(arguments.get("pages") or 1), max_chars=int(arguments.get("max_chars") or 16000))
-            else:
-                raise ValueError(f"Unknown site MCP tool: {name}")
+            payload = call_tool(name, arguments, sites)
             value = {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}], "structuredContent": payload}
         else:
             response = {"jsonrpc": "2.0", "id": request_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}

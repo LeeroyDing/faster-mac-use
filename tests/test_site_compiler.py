@@ -126,7 +126,7 @@ def test_heal_site_l1_l2_l3_and_write_guard(tmp_path: Path):
     def probe(name, spec):
         calls.append(name)
         return {"ok": len(calls) > 1, "status": 401 if len(calls) == 1 else 200}
-    result = heal_site("heal.example.test", sites_dir=tmp_path, probe=probe, relogin=lambda host, name: True)
+    result = heal_site("heal.example.test", sites_dir=tmp_path, probe=probe, relogin=lambda endpoint: True)
     assert result["ok"] and result["healed"]["read"]["level"] == "L1"
     assert calls == ["read", "read"]
     result2 = heal_site("heal.example.test", "read", sites_dir=tmp_path, probe=lambda n, s: {"ok": True, "status": 200})
