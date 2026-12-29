@@ -157,10 +157,12 @@ def _snapshot_pid_tree(
 ) -> dict[int, int]:
     if not isinstance(root_pid, int) or root_pid <= 0 or root_pid == os.getpid():
         return {}
+    if expected_start is None:
+        return {}
     root_info = proc_info(root_pid)
     if root_info is None:
         return {}
-    if expected_start is not None and root_info.start != expected_start:
+    if root_info.start != expected_start:
         return {}
     snapshot: dict[int, int] = {root_pid: root_info.start}
     if not include_descendants:
@@ -188,8 +190,8 @@ def _snapshot_pid_tree(
     seen = {root_pid, os.getpid()}
     while frontier:
         parent = frontier.pop(0)
-        parent_info = proc_info(parent)
-        if parent_info is None or parent_info.start != snapshot[parent]:
+        parent_expected_start = snapshot.get(parent)
+        if parent_expected_start is None:
             continue
         for child in children.get(parent, ()):
             if child in seen:
@@ -197,6 +199,9 @@ def _snapshot_pid_tree(
             info = proc_info(child)
             if info is None or info.ppid != parent:
                 continue
+            parent_info = proc_info(parent)
+            if parent_info is None or parent_info.start != parent_expected_start:
+                break
             seen.add(child)
             snapshot[child] = info.start
             frontier.append(child)

@@ -1715,6 +1715,67 @@ run().catch(e => { console.error(e); process.exit(1); });
                 self.assertTrue(reply.startswith("Error:"), f"expected Error reply, got {reply!r}")
                 srv_thread.join(timeout=5.0)
 
+    def test_snapshot_pid_tree_skips_when_expected_start_missing(self) -> None:
+        from unittest.mock import patch
+        from fmu.browser_engine import BrowserEngine, _snapshot_pid_tree
+        from fmu.sessions import ProcInfo
+
+        fake_info = ProcInfo(pid=99999, ppid=1, name="node", start=1234)
+        with patch("fmu.browser_engine.proc_info", return_value=fake_info):
+            self.assertEqual(
+                _snapshot_pid_tree(99999, include_descendants=True, expected_start=None),
+                {},
+            )
+
+        eng = BrowserEngine()
+        eng._pw_driver_pid = 99999
+        eng._pw_driver_start = None
+        terminated: list[dict[int, int]] = []
+        with patch("fmu.browser_engine.proc_info", return_value=fake_info), patch(
+            "fmu.browser_engine._terminate_pid_snapshot",
+            side_effect=lambda snap, **_kw: terminated.append(snap),
+        ):
+            eng._force_kill_pw_tree()
+            eng._evict_dead_browser()
+        self.assertEqual(terminated, [{}, {}])
+
+    def test_snapshot_pid_tree_rejects_reparented_descendant(self) -> None:
+        from unittest.mock import patch
+        from fmu.browser_engine import _snapshot_pid_tree
+        from fmu.sessions import ProcInfo
+
+        infos = {
+            30000: ProcInfo(pid=30000, ppid=1, name="node", start=100),
+            40000: ProcInfo(pid=40000, ppid=1, name="other", start=999),
+            50000: ProcInfo(pid=50000, ppid=30000, name="chrome", start=200),
+        }
+        ps_out = "30000 1\n40000 30000\n50000 30000\n"
+        with (
+            patch("fmu.browser_engine.proc_info", side_effect=lambda pid: infos.get(pid)),
+            patch("fmu.browser_engine.subprocess.check_output", return_value=ps_out),
+        ):
+            snap = _snapshot_pid_tree(30000, include_descendants=True, expected_start=100)
+        self.assertEqual(snap, {30000: 100, 50000: 200})
+
+    def test_close_warm_site_tabs_bounds_blocking_liveness_check(self) -> None:
+        import threading
+        from fmu.cua_runtime import FasterMacUseRuntime
+
+        rt = FasterMacUseRuntime()
+        block_ev = threading.Event()
+        rt.browser._tabs["warm-1"] = object()
+        rt.browser._is_session_alive = lambda _sess: (block_ev.wait(timeout=5.0), False)[1]  # type: ignore[method-assign]
+        rt._site_warm_tabs["example.com"] = (object(), 0.0)
+        try:
+            t0 = time.monotonic()
+            rt._close_warm_site_tabs(max_age=None, timeout_s=0.1)
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 1.0)
+        finally:
+            block_ev.set()
+            rt.browser.shutdown(timeout_s=1.0)
+            rt._pool.shutdown(wait=False, cancel_futures=True)
+
 
 if __name__ == "__main__":
     unittest.main()
