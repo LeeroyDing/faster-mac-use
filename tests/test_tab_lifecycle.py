@@ -1776,6 +1776,37 @@ run().catch(e => { console.error(e); process.exit(1); });
             snap = _snapshot_pid_tree(30000, include_descendants=True, expected_start=100)
         self.assertEqual(snap, {30000: 100, 50000: 200})
 
+    def test_terminate_pid_snapshot_waits_after_sigkill_and_reports_survivors(self) -> None:
+        import io
+        import signal
+        from contextlib import redirect_stderr
+        from unittest.mock import patch
+        from fmu.browser_engine import _terminate_pid_snapshot
+
+        kills: list[tuple[int, int]] = []
+        stderr_buf = io.StringIO()
+        with (
+            patch("fmu.browser_engine._live_matching_pids", return_value=[42424]),
+            patch("fmu.browser_engine.os.kill", side_effect=lambda pid, sig: kills.append((pid, sig))),
+            redirect_stderr(stderr_buf),
+        ):
+            survivors = _terminate_pid_snapshot({42424: 100}, grace_s=0.0, kill_grace_s=0.06)
+        self.assertEqual(kills, [(42424, signal.SIGTERM), (42424, signal.SIGKILL)])
+        self.assertEqual(survivors, [42424])
+        self.assertIn("42424", stderr_buf.getvalue())
+
+        # Process exits after SIGKILL -> returns empty list and prints no warning.
+        stderr_buf2 = io.StringIO()
+        live_seq = iter([[42424], [42424], [42424], []])
+        with (
+            patch("fmu.browser_engine._live_matching_pids", side_effect=lambda _s: next(live_seq, [])),
+            patch("fmu.browser_engine.os.kill"),
+            redirect_stderr(stderr_buf2),
+        ):
+            survivors2 = _terminate_pid_snapshot({42424: 100}, grace_s=0.0, kill_grace_s=0.5)
+        self.assertEqual(survivors2, [])
+        self.assertEqual(stderr_buf2.getvalue(), "")
+
     def test_close_warm_site_tabs_bounds_blocking_liveness_check(self) -> None:
         import threading
         from fmu.cua_runtime import FasterMacUseRuntime

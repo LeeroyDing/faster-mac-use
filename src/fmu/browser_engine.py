@@ -15,6 +15,7 @@ import queue
 import re
 import signal
 import subprocess
+import sys
 import threading
 import time
 from urllib.parse import urlparse
@@ -236,10 +237,15 @@ def _live_matching_pids(snapshot: dict[int, int]) -> list[int]:
     return live
 
 
-def _terminate_pid_snapshot(snapshot: dict[int, int], *, grace_s: float = 0.8) -> None:
+def _terminate_pid_snapshot(
+    snapshot: dict[int, int],
+    *,
+    grace_s: float = 0.8,
+    kill_grace_s: float = 0.5,
+) -> list[int]:
     live = _live_matching_pids(snapshot)
     if not live:
-        return
+        return []
     for pid in reversed(live):
         try:
             os.kill(pid, signal.SIGTERM)
@@ -249,13 +255,24 @@ def _terminate_pid_snapshot(snapshot: dict[int, int], *, grace_s: float = 0.8) -
     while time.monotonic() < deadline:
         live = _live_matching_pids(snapshot)
         if not live:
-            return
+            return []
         time.sleep(0.05)
     for pid in reversed(_live_matching_pids(snapshot)):
         try:
             os.kill(pid, signal.SIGKILL)
         except OSError:
             pass
+    kill_deadline = time.monotonic() + max(0.0, float(kill_grace_s))
+    survivors = _live_matching_pids(snapshot)
+    while survivors and time.monotonic() < kill_deadline:
+        time.sleep(0.05)
+        survivors = _live_matching_pids(snapshot)
+    if survivors:
+        print(
+            f"# fmu warning: process(es) still alive after SIGKILL: {survivors}",
+            file=sys.stderr,
+        )
+    return survivors
 
 
 def _batch_target(req: dict[str, Any]) -> tuple[str, str]:
