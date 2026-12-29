@@ -1336,6 +1336,7 @@ run().catch(e => { console.error(e); process.exit(1); });
 
     def test_evict_dead_browser_reaps_surviving_headless_tree_and_launch_failure(self) -> None:
         from fmu.browser_engine import _live_matching_pids, _snapshot_pid_tree
+        from fmu.sessions import proc_info
 
         def _spawn_tree() -> tuple[subprocess.Popen[str], int]:
             proc = subprocess.Popen(
@@ -1370,14 +1371,16 @@ run().catch(e => { console.error(e); process.exit(1); });
             driver, child_pid = _spawn_tree()
             procs.append(driver)
             child_pids.append(child_pid)
-            snap = _snapshot_pid_tree(driver.pid, include_descendants=True)
+            driver_info = proc_info(driver.pid)
+            assert driver_info is not None
+            snap = _snapshot_pid_tree(driver.pid, include_descendants=True, expected_start=driver_info.start)
             self.assertIn(driver.pid, snap)
             self.assertIn(child_pid, snap)
 
             eng._raw_browser = _FakePlaywrightBrowser()
             eng._pw = _FailingStopPw(driver)
             eng._pw_driver_pid = driver.pid
-            eng._pw_driver_start = snap[driver.pid]
+            eng._pw_driver_start = driver_info.start
             eng._is_cdp_chrome = False
             eng._evict_dead_browser()
             driver.wait(timeout=3.0)
@@ -1387,22 +1390,32 @@ run().catch(e => { console.error(e); process.exit(1); });
             cdp_driver, ext_child_pid = _spawn_tree()
             procs.append(cdp_driver)
             child_pids.append(ext_child_pid)
-            ext_snap = _snapshot_pid_tree(ext_child_pid, include_descendants=False)
+            cdp_info = proc_info(cdp_driver.pid)
+            ext_info = proc_info(ext_child_pid)
+            assert cdp_info is not None and ext_info is not None
+            ext_snap = _snapshot_pid_tree(ext_child_pid, include_descendants=False, expected_start=ext_info.start)
             eng._raw_browser = _FakePlaywrightBrowser()
             eng._pw = _FailingStopPw(cdp_driver)
             eng._pw_driver_pid = cdp_driver.pid
-            eng._pw_driver_start = _snapshot_pid_tree(cdp_driver.pid, include_descendants=False)[cdp_driver.pid]
+            eng._pw_driver_start = cdp_info.start
             eng._is_cdp_chrome = True
             eng._evict_dead_browser()
             cdp_driver.wait(timeout=3.0)
-            self.assertEqual(_live_matching_pids(_snapshot_pid_tree(cdp_driver.pid, include_descendants=False)), [])
+            self.assertEqual(
+                _live_matching_pids(
+                    _snapshot_pid_tree(cdp_driver.pid, include_descendants=False, expected_start=cdp_info.start)
+                ),
+                [],
+            )
             self.assertEqual(_live_matching_pids(ext_snap), [ext_child_pid])
 
             # 3. Launch failure cleans up started Playwright driver instead of leaking it.
             leak_driver, leak_child_pid = _spawn_tree()
             procs.append(leak_driver)
             child_pids.append(leak_child_pid)
-            leak_snap = _snapshot_pid_tree(leak_driver.pid, include_descendants=True)
+            leak_info = proc_info(leak_driver.pid)
+            assert leak_info is not None
+            leak_snap = _snapshot_pid_tree(leak_driver.pid, include_descendants=True, expected_start=leak_info.start)
 
             class _FailingLaunchPw(_FailingStopPw):
                 def __init__(self, proc: subprocess.Popen[str]) -> None:
@@ -1438,6 +1451,7 @@ run().catch(e => { console.error(e); process.exit(1); });
     def test_shutdown_force_kills_tracked_tree_when_worker_wedged(self) -> None:
         import threading
         from fmu.browser_engine import BrowserEngine, _live_matching_pids, _snapshot_pid_tree
+        from fmu.sessions import proc_info
 
         eng = BrowserEngine()
         started = threading.Event()
@@ -1465,11 +1479,13 @@ run().catch(e => { console.error(e); process.exit(1); });
         try:
             assert proc.stdout is not None
             child_pid = int(proc.stdout.readline().strip())
-            snap = _snapshot_pid_tree(proc.pid, include_descendants=True)
+            driver_info = proc_info(proc.pid)
+            assert driver_info is not None
+            snap = _snapshot_pid_tree(proc.pid, include_descendants=True, expected_start=driver_info.start)
             self.assertIn(child_pid, snap)
 
             eng._pw_driver_pid = proc.pid
-            eng._pw_driver_start = snap[proc.pid]
+            eng._pw_driver_start = driver_info.start
             eng._is_cdp_chrome = False
             eng._ext_bridge_inst = _StubBridge()  # type: ignore[assignment]
 
@@ -1507,6 +1523,7 @@ run().catch(e => { console.error(e); process.exit(1); });
         import signal as _sig
         import socket as _sock
         from fmu.browser_engine import _live_matching_pids, _snapshot_pid_tree
+        from fmu.sessions import proc_info
 
         def _send_sock(sock_path: str, payload: dict[str, Any], timeout: float = 20.0) -> str:
             with _sock.socket(_sock.AF_UNIX, _sock.SOCK_STREAM) as s:
@@ -1559,7 +1576,9 @@ run().catch(e => { console.error(e); process.exit(1); });
                     )
                     self.assertIn("about:blank", out)
 
-                    tree = _snapshot_pid_tree(proc.pid, include_descendants=True)
+                    proc_info_entry = proc_info(proc.pid)
+                    assert proc_info_entry is not None
+                    tree = _snapshot_pid_tree(proc.pid, include_descendants=True, expected_start=proc_info_entry.start)
                     descendants = {pid: st for pid, st in tree.items() if pid != proc.pid}
                     self.assertGreater(len(descendants), 0, "expected Playwright/Chromium child processes")
 
