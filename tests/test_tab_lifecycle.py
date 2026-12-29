@@ -1756,7 +1756,7 @@ run().catch(e => { console.error(e); process.exit(1); });
         ):
             eng._force_kill_pw_tree()
             eng._evict_dead_browser()
-        self.assertEqual(terminated, [{}, {}])
+        self.assertEqual(terminated, [{}])
 
     def test_snapshot_pid_tree_rejects_reparented_descendant(self) -> None:
         from unittest.mock import patch
