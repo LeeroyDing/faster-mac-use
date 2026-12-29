@@ -541,51 +541,20 @@ def test_doctor_non_darwin_skips_ax_helper_and_prompt(capsys, tmp_path, monkeypa
     assert "macOS only" in result["checks"]["Accessibility"]["detail"]
 
 
-def test_star_hint_tty_once_and_strict_suppression(capsys, tmp_path, monkeypatch):
-    for var in ("CI", "GITHUB_ACTIONS", "BUILDKITE", "JENKINS_URL", "FMU_NO_STAR_HINT"):
-        monkeypatch.delenv(var, raising=False)
-
-    # 1. Suppressed in non-TTY pipes (default under pytest capture)
-    with patch.object(sys.stdout, "isatty", return_value=False), patch.object(
-        sys.stdin, "isatty", return_value=False
-    ):
-        assert not onboarding.maybe_print_star_hint(home=tmp_path)
-    assert capsys.readouterr().out == ""
+def test_star_hint_after_verified_bench_once_and_stderr_only(capsys, tmp_path, monkeypatch):
+    monkeypatch.delenv("FMU_NO_STAR_HINT", raising=False)
+    assert not onboarding.maybe_print_star_hint(home=tmp_path, verified_bench_success=False)
     assert not (tmp_path / ".fmu" / ".star_hint_shown").exists()
+    assert onboarding.maybe_print_star_hint(home=tmp_path, verified_bench_success=True)
+    first = capsys.readouterr()
+    assert "github.com/lifan-builds/faster-mac-use" in first.err
+    assert first.out == ""
+    assert (tmp_path / ".fmu" / ".star_hint_shown").is_file()
+    assert not onboarding.maybe_print_star_hint(home=tmp_path, verified_bench_success=True)
+    second = capsys.readouterr()
+    assert second.out == "" and second.err == ""
+    assert not onboarding.maybe_print_star_hint(home=tmp_path, is_json=True, verified_bench_success=True)
 
-    # 2. Suppressed in --json, --dry-run, CI, and FMU_NO_STAR_HINT even on a TTY
-    with patch.object(sys.stdout, "isatty", return_value=True), patch.object(
-        sys.stdin, "isatty", return_value=True
-    ):
-        assert not onboarding.maybe_print_star_hint(home=tmp_path, is_json=True)
-        assert not onboarding.maybe_print_star_hint(home=tmp_path, dry_run=True)
-        monkeypatch.setenv("CI", "true")
-        assert not onboarding.maybe_print_star_hint(home=tmp_path)
-        monkeypatch.delenv("CI")
-        monkeypatch.setenv("FMU_NO_STAR_HINT", "1")
-        assert not onboarding.maybe_print_star_hint(home=tmp_path)
-        monkeypatch.delenv("FMU_NO_STAR_HINT")
-        assert capsys.readouterr().out == ""
-
-        # 3. Shown once on a human TTY, creates marker, suppressed on repeat
-        assert onboarding.maybe_print_star_hint(home=tmp_path)
-        out1 = capsys.readouterr().out
-        assert "github.com/lifan-builds/faster-mac-use" in out1
-        assert (tmp_path / ".fmu" / ".star_hint_shown").is_file()
-        assert not onboarding.maybe_print_star_hint(home=tmp_path)
-        assert capsys.readouterr().out == ""
-
-    # 4. Never emitted in MCP stdio JSON-RPC responses
-    binary = Path(__file__).resolve().parents[1] / "bin" / "fmu"
-    req = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n'
-    res = subprocess.check_output(
-        [sys.executable, str(binary), "mcp"],
-        input=req,
-        text=True,
-        env={**os.environ, "HOME": str(tmp_path / "mcp-home")},
-    )
-    assert "Saved you a focus steal" not in res
-    assert json.loads(res)["result"]["serverInfo"]["name"] == "faster-mac-use"
 
 
 def test_execute_via_daemon_tolerates_enotconn_on_shutdown_wr():

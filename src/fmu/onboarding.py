@@ -60,30 +60,31 @@ def maybe_print_star_hint(
     *,
     is_json: bool = False,
     dry_run: bool = False,
+    verified_bench_success: bool = False,
 ) -> bool:
-    """Print a one-time GitHub star hint only on interactive human TTY runs."""
-    if is_json or dry_run:
+    """Persist and optionally print the one-time hint after a verified bench run."""
+    if dry_run or is_json or not verified_bench_success:
         return False
     if any(
         os.environ.get(k, "").strip() not in ("", "0", "false", "False")
         for k in _STAR_HINT_SUPPRESS_ENVS
     ):
         return False
-    try:
-        if not (sys.stdout.isatty() and sys.stdin.isatty()):
-            return False
-    except (OSError, ValueError):
-        return False
-    base = (home or Path.home()) / ".fmu"
+    configured = os.environ.get("FMU_HOME", "").strip()
+    if home is None and configured:
+        base = Path(configured).expanduser()
+    else:
+        base = (home or Path.home()) / ".fmu"
     marker = base / ".star_hint_shown"
     if marker.exists():
         return False
     try:
         base.mkdir(parents=True, exist_ok=True)
-        marker.write_text(f"{__version__}\n", encoding="utf-8")
+        with marker.open("x", encoding="utf-8") as handle:
+            handle.write(f"{__version__}\n")
     except OSError:
         return False
-    print(STAR_HINT_LINE)
+    print(STAR_HINT_LINE, file=sys.stderr)
     return True
 
 
@@ -856,8 +857,6 @@ def _doctor(entry: Path, args: argparse.Namespace) -> int:
             "Skills and plugins  "
             + (", ".join(report["setup"]) or "none detected · fmu setup --all")
         )
-        if ok:
-            maybe_print_star_hint(home=home, is_json=False)
     return 0 if ok else 1
 
 
