@@ -260,7 +260,7 @@ def _terminate_pid_snapshot(
     grace_s: float = 0.8,
     kill_grace_s: float = 0.5,
 ) -> list[int]:
-    tracked = _live_matching_pids(snapshot)
+    tracked = _live_tracked_pids(snapshot, list(snapshot))
     if not tracked:
         return []
     for pid in reversed(tracked):

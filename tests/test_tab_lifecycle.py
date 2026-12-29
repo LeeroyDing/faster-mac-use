@@ -1747,6 +1747,7 @@ run().catch(e => { console.error(e); process.exit(1); });
             )
 
         eng = BrowserEngine()
+        self.addCleanup(eng.shutdown)
         eng._pw_driver_pid = 99999
         eng._pw_driver_start = None
         terminated: list[dict[int, int]] = []
@@ -1866,6 +1867,30 @@ run().catch(e => { console.error(e); process.exit(1); });
         self.assertEqual(reused_kills, [(50000, signal.SIGTERM), (30000, signal.SIGTERM)])
         self.assertEqual(reused_survivors, [])
         self.assertEqual(reused_stderr.getvalue(), "")
+
+        # Parent already exited before _terminate_pid_snapshot begins -> reparented
+        # child with matching start time is still signaled and reported.
+        already_dead_kills: list[tuple[int, int]] = []
+        already_dead_stderr = io.StringIO()
+
+        def fake_already_dead_proc_info(pid: int) -> ProcInfo | None:
+            if pid == 50000:
+                return ProcInfo(pid=50000, ppid=1, start=200, name="chrome")
+            return None
+
+        with (
+            patch("fmu.browser_engine.proc_info", side_effect=fake_already_dead_proc_info),
+            patch("fmu.browser_engine.os.kill", side_effect=lambda pid, sig: already_dead_kills.append((pid, sig))),
+            redirect_stderr(already_dead_stderr),
+        ):
+            already_dead_survivors = _terminate_pid_snapshot(
+                {30000: 100, 50000: 200},
+                grace_s=0.0,
+                kill_grace_s=0.06,
+            )
+        self.assertEqual(already_dead_kills, [(50000, signal.SIGTERM), (50000, signal.SIGKILL)])
+        self.assertEqual(already_dead_survivors, [50000])
+        self.assertIn("50000", already_dead_stderr.getvalue())
 
     def test_close_warm_site_tabs_bounds_blocking_liveness_check(self) -> None:
         import threading
