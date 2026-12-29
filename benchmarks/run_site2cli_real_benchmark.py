@@ -21,7 +21,7 @@ from typing import Any
 
 from fmu import headlessify as hf
 from fmu import site_classify
-from fmu.site_compiler import compile_samples, project
+from fmu.site_compiler import compile_samples
 
 
 SITES: tuple[dict[str, Any], ...] = (

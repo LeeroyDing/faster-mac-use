@@ -542,9 +542,21 @@ def test_doctor_non_darwin_skips_ax_helper_and_prompt(capsys, tmp_path, monkeypa
 
 
 def test_star_hint_after_verified_bench_once_and_stderr_only(capsys, tmp_path, monkeypatch):
-    monkeypatch.delenv("FMU_NO_STAR_HINT", raising=False)
+    for var in ("CI", "GITHUB_ACTIONS", "BUILDKITE", "JENKINS_URL", "FMU_NO_STAR_HINT"):
+        monkeypatch.delenv(var, raising=False)
     assert not onboarding.maybe_print_star_hint(home=tmp_path, verified_bench_success=False)
     assert not (tmp_path / ".fmu" / ".star_hint_shown").exists()
+
+    monkeypatch.setenv("CI", "true")
+    assert not onboarding.maybe_print_star_hint(home=tmp_path, verified_bench_success=True)
+    assert not (tmp_path / ".fmu" / ".star_hint_shown").exists()
+    monkeypatch.delenv("CI", raising=False)
+
+    monkeypatch.setenv("FMU_NO_STAR_HINT", "1")
+    assert not onboarding.maybe_print_star_hint(home=tmp_path, verified_bench_success=True)
+    assert not (tmp_path / ".fmu" / ".star_hint_shown").exists()
+    monkeypatch.delenv("FMU_NO_STAR_HINT", raising=False)
+
     assert onboarding.maybe_print_star_hint(home=tmp_path, verified_bench_success=True)
     first = capsys.readouterr()
     assert "github.com/lifan-builds/faster-mac-use" in first.err
@@ -554,6 +566,29 @@ def test_star_hint_after_verified_bench_once_and_stderr_only(capsys, tmp_path, m
     second = capsys.readouterr()
     assert second.out == "" and second.err == ""
     assert not onboarding.maybe_print_star_hint(home=tmp_path, is_json=True, verified_bench_success=True)
+
+
+def test_bench_markdown_suppresses_star_hint(capsys, tmp_path, monkeypatch):
+    from fmu import site_bench
+
+    monkeypatch.setenv("FMU_HOME", str(tmp_path / "home"))
+    for var in ("CI", "GITHUB_ACTIONS", "BUILDKITE", "JENKINS_URL", "FMU_NO_STAR_HINT"):
+        monkeypatch.delenv(var, raising=False)
+    fake_report = {
+        "ok": True, "site": "hn-algolia", "domain": "hn.algolia.com", "action": "front_page", "tier": "http",
+        "runs": 1, "requested_runs": 1, "status": 200, "est_tokens": 100, "tabs": 0, "cookies_stored": 0,
+        "secret_audit": "pass", "rate_limit_ms": 300,
+        "vision_baseline": {"est_tokens": 1290, "method": "screenshot", "tabs": 1},
+        "cold_ms": 50.0, "warm_p50_ms": 40.0, "samples_ms": [50.0],
+        "dom_baseline": {"available": False, "reason": "disabled"},
+        "token_savings_vs_vision_pct": 92.2,
+    }
+    monkeypatch.setattr(site_bench, "bench_site", lambda *a, **kw: fake_report)
+    rc = site_bench.run_bench_cli(["hn-algolia", "front_page", "--no-dom", "--markdown"])
+    captured = capsys.readouterr()
+    assert rc == 0 and "| tabs | 0 |" in captured.out
+    assert captured.err == ""
+    assert not (tmp_path / "home" / ".star_hint_shown").exists()
 
 
 

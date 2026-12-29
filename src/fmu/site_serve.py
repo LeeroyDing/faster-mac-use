@@ -165,12 +165,17 @@ def create_site_http_server(
             wanted = {str(x) for x in (arguments.get("sites") or tool_sites or [])}
             return [r for r in rows if not wanted or r.get("site") in wanted or r.get("domain") in wanted]
         if name == "site_call":
+            try:
+                pages = int(arguments.get("pages") or 1)
+                max_chars = int(arguments.get("max_chars") or 16000)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("Invalid integer parameter for 'pages' or 'max_chars'") from exc
             return runner(
                 str(arguments.get("site") or ""),
                 str(arguments.get("action") or ""),
                 arguments.get("args") or {},
-                pages=int(arguments.get("pages") or 1),
-                max_chars=int(arguments.get("max_chars") or 16000),
+                pages=pages,
+                max_chars=max_chars,
             )
         raise ValueError(f"Unknown site MCP tool: {name}")
 
@@ -253,11 +258,11 @@ def create_site_http_server(
                     return
                 site_name, action_name = parts
                 args = body.get("args") if isinstance(body.get("args"), dict) else {}
-                pages = int(body.get("pages") or 1)
                 confirm_write = bool(body.get("confirmWrite") or body.get("confirm_write"))
                 try:
+                    pages = int(body.get("pages") or 1)
                     result = runner(site_name, action_name, args, pages=pages, confirm_write=confirm_write)
-                except ValueError as exc:
+                except (TypeError, ValueError) as exc:
                     self._send_json(400, {"ok": False, "error": str(exc)})
                     return
                 status = 403 if result.get("requires_confirmation") else (200 if result.get("ok") else 400)

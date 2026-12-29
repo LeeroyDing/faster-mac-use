@@ -10,6 +10,7 @@ import inspect
 import json
 from pathlib import Path
 import re
+from typing import Any
 from urllib.parse import unquote, urlparse
 
 from fmu import headlessify as hf
@@ -154,7 +155,12 @@ def _action(group, path, hints, sample_args):
         value = values[0]
         if sample_args is not None:
             sample_args[key] = value
-        if len(values) == 1 and key_lower.startswith("id_") or (len(values) == 1 and key_lower == "id"):
+        if (
+            len(values) == 1
+            and (key_lower == "id" or key_lower.startswith("id_"))
+            and str(value) not in hints
+            and not _PRIVATE.search(key)
+        ):
             spec.update(default=value, required=False)
         if key_lower in _CURSORS:
             spec.update(type="string", default=None, required=False)
@@ -417,7 +423,7 @@ def heal_site(
             if result.get("ok"):
                 healed[key] = {"tier": result.get("tier", spec.get("tier", "http")), "level": level, "steps": [level]}
                 continue
-            if result.get("drift_detected") and callable(rescan_fetch_fn):
+            if result.get("drift_detected") and result.get("should_heal", True) and callable(rescan_fetch_fn):
                 rescanned = site_heal.rescan_site_action(
                     adapter,
                     key,
@@ -436,7 +442,7 @@ def heal_site(
                         "patches": rescanned.get("patches") or [],
                     }
                     continue
-            if result.get("drift_detected") and callable(rerecord):
+            if result.get("drift_detected") and result.get("should_heal", True) and callable(rerecord):
                 replacement = invoke_rerecord(rerecord, domain, key)
                 if isinstance(replacement, dict) and replacement.get("became_write"):
                     failed[key] = replacement.get("reason") or "Endpoint became a mutating write"
@@ -489,7 +495,7 @@ def heal_site(
                 "reprobe_command": result.get("reprobe_command") or f"fmu learn {req_url}",
                 "prior_preserved": True,
             }
-            if callable(rescan_fetch_fn):
+            if result.get("should_heal", True) and callable(rescan_fetch_fn):
                 def _verify_rescan(cand, a):
                     checked_r = hf.probe_and_verify_action(
                         domain, cand, sample_args=a,
@@ -511,7 +517,7 @@ def heal_site(
                         "patches": rescanned.get("patches") or [],
                     }
                     continue
-            if callable(rerecord):
+            if result.get("should_heal", True) and callable(rerecord):
                 rec = invoke_rerecord(rerecord, domain, key)
                 if isinstance(rec, dict) and rec.get("became_write"):
                     failed[key] = rec.get("reason") or "Endpoint became a mutating write"
@@ -540,14 +546,19 @@ def heal_site(
             failed[key] = result.get("reason", "Read failed")
     if changed:
         sdir = hf.get_sites_dir(sites_dir)
-        active_path = sdir / f"{domain}.yaml"
+        raw_path = adapter.get("_path")
+        active_path = Path(raw_path) if raw_path and Path(raw_path).is_file() else (sdir / f"{domain}.yaml")
         snapshot_path = None
         if active_path.is_file():
             hdir = site_heal.history_dir(domain, sites_dir=sdir)
             from datetime import datetime, timezone
             stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%f")
             snapshot_path = hdir / f"{stamp}_heal.yaml"
-            hf._write_private_text(snapshot_path, active_path.read_text(encoding="utf-8"))
+            if active_path.suffix.lower() == ".json":
+                snap_text = hf._dump_adapter_text({k: v for k, v in adapter.items() if not str(k).startswith("_")})
+            else:
+                snap_text = active_path.read_text(encoding="utf-8")
+            hf._write_private_text(snapshot_path, snap_text)
         saved = hf.save_adapter({**adapter, "actions": updated_actions}, sites_dir=sites_dir, merge=False, backup=True)
         site_heal.append_heal_log(
             domain,

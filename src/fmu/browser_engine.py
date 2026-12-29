@@ -565,7 +565,7 @@ class BrowserEngine:
                             break
                 verb = str(msg.get("method") or "GET").upper()
                 if msg.get("requestBody") is not None or verb == "POST":
-                    self.auto_headlessifier.record_exchange(
+                    self.auto_headlessifier.enqueue_exchange(
                         {
                             "url": u,
                             "method": verb,
@@ -3300,12 +3300,27 @@ class BrowserEngine:
                     ]
                     out.update(_skip_summary(list(raw_close.get("skipped") or [])))
             else:
-                allow_protected = has_selector or any(r["status"] == "orphan-orca-card-closed" for r in plan)
-                res = self.reap_agent_tabs(plan, reason=reason, dry_run=dry_run, allow_protected_pages=allow_protected)
+                if has_selector:
+                    res = self.reap_agent_tabs(plan, reason=reason, dry_run=dry_run, allow_protected_pages=True)
+                    reaped_tabs = list(res["reapedTabs"])
+                    reap_skipped = list(res["skipped"])
+                else:
+                    card_plan = [r for r in plan if r["status"] == "orphan-orca-card-closed"]
+                    other_plan = [r for r in plan if r["status"] != "orphan-orca-card-closed"]
+                    reaped_tabs = []
+                    reap_skipped = []
+                    if other_plan:
+                        res_other = self.reap_agent_tabs(other_plan, reason=reason, dry_run=dry_run, allow_protected_pages=False)
+                        reaped_tabs.extend(res_other["reapedTabs"])
+                        reap_skipped.extend(res_other["skipped"])
+                    if card_plan:
+                        res_card = self.reap_agent_tabs(card_plan, reason=reason, dry_run=dry_run, allow_protected_pages=True)
+                        reaped_tabs.extend(res_card["reapedTabs"])
+                        reap_skipped.extend(res_card["skipped"])
                 out["dryRun"] = bool(dry_run)
                 out["reaped"] = [
                     {"profileId": r.get("profileId") or "", "tabId": r.get("tabId"), "url": sanitize_url(r.get("url"))}
-                    for r in res["reapedTabs"]
+                    for r in reaped_tabs
                 ]
                 eligible_keys = {tab_key(r["profile_id"], r["tab_id"]) for r in matched_rows}
                 skipped = [
@@ -3313,7 +3328,7 @@ class BrowserEngine:
                     for t in tabs_out
                     if t["protectedReason"] and (not has_selector or tab_key(t["profileId"], t["tabId"]) in eligible_keys)
                 ]
-                out.update(_skip_summary(skipped + res["skipped"]))
+                out.update(_skip_summary(skipped + reap_skipped))
         return out
 
     def _list_stale_tabs_inner(

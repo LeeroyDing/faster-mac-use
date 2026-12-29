@@ -5254,6 +5254,7 @@ class FasterMacUseRuntime:
             return json.dumps(res, ensure_ascii=False, indent=2)
 
         if op == "heal":
+            from fmu.headlessify import execute_http_tier1
             from fmu.site_compiler import heal_site
             from fmu.site_browser import login
             from fmu import site_heal
@@ -5289,7 +5290,9 @@ class FasterMacUseRuntime:
                         self.browser.start_network_capture(tab.tab_id, capture_opts)
                         tab.goto(target_url).diff()
                         stopped = self.browser.stop_network_capture(tab.tab_id)
-                        return list(stopped.get("records") or [])
+                        records = list(stopped.get("records") or [])
+                        blocked_writes = list(stopped.get("blockedWrites") or [])
+                        return records + blocked_writes
                     finally:
                         tab.close()
 

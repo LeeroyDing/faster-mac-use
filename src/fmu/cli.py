@@ -1512,7 +1512,11 @@ def _run_site_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
             sys.stdout.write("Usage: fmu site serve [--host 127.0.0.1] [--port 8788] [--sites SITE ...]\n")
             return 0
         host = rest[rest.index("--host") + 1] if ("--host" in rest and rest.index("--host") + 1 < len(rest)) else "127.0.0.1"
-        port = int(rest[rest.index("--port") + 1]) if ("--port" in rest and rest.index("--port") + 1 < len(rest)) else 8788
+        try:
+            port = int(rest[rest.index("--port") + 1]) if ("--port" in rest and rest.index("--port") + 1 < len(rest)) else 8788
+        except ValueError:
+            sys.stderr.write("Error: --port must be an integer\n")
+            return 2
         selected: list[str] = []
         if "--sites" in rest:
             idx = rest.index("--sites") + 1

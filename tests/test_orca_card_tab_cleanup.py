@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import io
-import json
 import os
 from pathlib import Path
 import sqlite3
@@ -478,6 +477,40 @@ class OrcaCardTabCleanupTests(unittest.TestCase):
         self.assertEqual(skipped_by_id[2], "user-touched")
         self.assertEqual(skipped_by_id[3], "keep:handoff")
         self.assertEqual(skipped_by_id[4], "not-fmu-opened")
+
+    def test_cleanup_without_selector_splits_allow_protected_pages_by_card_closed(self) -> None:
+        self._add_item(777, "done", closed_at_s=3000.0, dispatch_id="ctx_777")
+        orca_closed = {"itemNumber": 777, "dispatchId": "ctx_777", "dataDir": str(self.orca_dir)}
+        with mock.patch.dict(os.environ, {"FMU_TAB_LEDGER": str(self.ledger_path)}, clear=False):
+            self.ledger.record(101, profile_id="prof-1", owner=self.live_owner, url="https://card-closed.example.com/", orca=orca_closed, now=2900.0)
+            self.ledger.record(102, profile_id="prof-1", owner=self.live_owner, url="https://idle-protected.example.com/login", now=100.0)
+            tabs = [
+                _tab(101, "https://card-closed.example.com/", owner=self.live_owner, lastUsedAt=2_900_000, bucket="C", reason="auth-or-payment-title"),
+                _tab(102, "https://idle-protected.example.com/login", owner=self.live_owner, lastUsedAt=100_000, bucket="C", reason="auth-or-payment-title"),
+            ]
+            bridge = _FakeBridge(tabs)
+            engine = BrowserEngine()
+            engine._ext_bridge_inst = bridge  # type: ignore[assignment]
+            try:
+                rep = engine.agent_tabs_report(cleanup=True, dry_run=True, idle_minutes=30, now=5000.0)
+                self.assertEqual([r["tabId"] for r in rep["reaped"]], [101])
+                reap_calls = [(p["tabs"], bool(p.get("allowProtectedPages"))) for m, p in bridge.calls if m == "reapAgentTabs"]
+                self.assertEqual(
+                    [([t["tabId"] for t in ts], allow) for ts, allow in reap_calls],
+                    [([101], True)],
+                )
+                # Also verify when tab 102 is bucket B in report (reapable), it still passes allowProtectedPages=False
+                tabs[1]["bucket"] = "B"
+                tabs[1]["reason"] = "idle-agent-tab"
+                bridge.calls.clear()
+                engine.agent_tabs_report(cleanup=True, dry_run=True, idle_minutes=30, now=5000.0)
+                reap_calls2 = [(p["tabs"], bool(p.get("allowProtectedPages"))) for m, p in bridge.calls if m == "reapAgentTabs"]
+                self.assertEqual(
+                    [([t["tabId"] for t in ts], allow) for ts, allow in reap_calls2],
+                    [([102], False), ([101], True)],
+                )
+            finally:
+                engine.shutdown()
 
 
 if __name__ == "__main__":

@@ -783,3 +783,249 @@ def test_cli_new_subcommands_revert_client_auth_and_recipe(tmp_path: Path, monke
     monkeypatch.setattr(sys, "argv", ["fmu", "site", "auth", "status"])
     assert cli._dispatch_cli(None, help_requested=False) == 0
     assert json.loads(capsys.readouterr().out) == []
+
+
+def test_heal_and_revert_registry_json_adapter_without_shadowing(tmp_path: Path):
+    slug_json = tmp_path / "hn-demo.json"
+    slug_json.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "site": "hn-demo",
+                "domain": "hn.demo.test",
+                "shareable": True,
+                "actions": {
+                    "front_page": {
+                        "side_effect": "read",
+                        "tier": "http",
+                        "request": {"method": "GET", "url": "https://hn.demo.test/v1/front", "auth": {"kind": "public"}},
+                        "contract": {"status": 200, "content_type": "json", "required_keys": ["hits"]},
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    res = site_compiler.heal_site(
+        "hn-demo",
+        "front_page",
+        sites_dir=tmp_path,
+        probe=lambda n, s: {"ok": False, "drift_detected": True},
+        rerecord=lambda d, n: {
+            "side_effect": "read",
+            "tier": "http",
+            "request": {"method": "GET", "url": "https://hn.demo.test/v2/front", "auth": {"kind": "public"}},
+            "contract": {"status": 200, "content_type": "json", "required_keys": ["hits"]},
+        },
+        enforce_cooldown=False,
+    )
+    assert res["ok"] is True
+    assert not slug_json.exists()
+    assert (tmp_path / "hn.demo.test.yaml").is_file()
+    assert (tmp_path / "hn.demo.test.yaml.bak").is_file()
+    reloaded = hf.load_adapter("hn-demo", sites_dir=tmp_path)
+    assert reloaded is not None
+    assert reloaded["actions"]["front_page"]["request"]["url"] == "https://hn.demo.test/v2/front"
+
+    reverted = site_heal.revert_heal("hn-demo", sites_dir=tmp_path)
+    assert reverted["ok"] is True
+    restored = hf.load_adapter("hn-demo", sites_dir=tmp_path)
+    assert restored is not None
+    assert restored["actions"]["front_page"]["request"]["url"] == "https://hn.demo.test/v1/front"
+
+
+def test_classify_waf_amzn_allow_and_403_html_login_wall():
+    assert site_classify.detect_waf_vendor(200, {"x-amzn-waf-action": "allow"}, "") is None
+    assert site_classify.detect_waf_vendor(403, {"x-amzn-waf-action": "block"}, "") == "aws_waf"
+
+    login_html = "<html><body><h1>Sign in</h1><form action='/login'><input type='password' name='pw'></form></body></html>"
+    clf_login = site_classify.classify_response(
+        403, None, headers={"Content-type": "text/html; charset=utf-8"}, body_text=login_html
+    )
+    assert clf_login.category == "auth_required"
+    assert clf_login.should_heal is False
+
+    reddit_block = "<html><body>You've been blocked by network security. Please try again later.</body></html>"
+    clf_waf = site_classify.classify_response(
+        403, None, headers={"Content-Type": "text/html"}, body_text=reddit_block
+    )
+    assert clf_waf.category == "waf_challenge"
+    assert clf_waf.should_heal is False
+
+
+def test_heal_site_skips_rescan_and_rerecord_when_should_heal_false(tmp_path: Path):
+    hf.save_adapter(
+        {
+            "domain": "waf.example.test",
+            "actions": {
+                "feed": {
+                    "side_effect": "read",
+                    "tier": "mv3_fetch",
+                    "request": {"method": "GET", "url": "https://waf.example.test/api/feed", "auth": {"kind": "chrome_session"}},
+                    "contract": {"status": 200, "content_type": "json", "required_keys": ["items"]},
+                }
+            },
+        },
+        sites_dir=tmp_path,
+        merge=False,
+    )
+    calls = {"rescan": 0, "rerecord": 0}
+
+    def fake_rescan(_url: str) -> dict:
+        calls["rescan"] += 1
+        return {"status": 200, "body": ""}
+
+    def fake_rerecord() -> dict:
+        calls["rerecord"] += 1
+        return {}
+
+    res = site_compiler.heal_site(
+        "waf.example.test",
+        "feed",
+        sites_dir=tmp_path,
+        rescan_fetch_fn=fake_rescan,
+        rerecord=fake_rerecord,
+        enforce_cooldown=False,
+        bg_fetch_fn=lambda u, o: {
+            "ok": False,
+            "status": 403,
+            "contentType": "text/html",
+            "headers": {"cf-mitigated": "challenge"},
+            "body": "<html>Just a moment...</html>",
+        },
+    )
+    assert res["ok"] is False
+    assert res["diagnostics"]["feed"]["failure_class"] == "waf_challenge"
+    assert calls == {"rescan": 0, "rerecord": 0}
+
+
+def test_recapture_root_path_and_daemon_heal_blocked_writes(tmp_path: Path, monkeypatch):
+    root_adapter = {
+        "domain": "root.example.test",
+        "actions": {
+            "home": {
+                "side_effect": "read",
+                "request": {"method": "GET", "url": "https://root.example.test/"},
+            }
+        },
+    }
+    res_root = site_heal.recapture_site_action(
+        root_adapter,
+        "home",
+        capture_fn=lambda u, opts: [
+            {"method": "POST", "url": "https://root.example.test/analytics", "status": 200},
+            {
+                "method": "GET",
+                "url": "https://root.example.test/api/home",
+                "status": 200,
+                "mime_type": "application/json",
+                "resource_type": "fetch",
+                "response_json": {"items": [{"id": 1}]},
+            },
+        ],
+    )
+    assert res_root["ok"] is True and not res_root.get("became_write")
+
+    # Verify daemon `op == "heal"` has execute_http_tier1 in scope and forwards Chrome blockedWrites
+    from fmu.cua_runtime import FasterMacUseRuntime
+
+    monkeypatch.setenv("FMU_SITES_DIR", str(tmp_path))
+    hf.save_adapter(
+        {
+            "domain": "bw.example.test",
+            "actions": {
+                "feed": {
+                    "side_effect": "read",
+                    "tier": "mv3_fetch",
+                    "request": {"method": "GET", "url": "https://bw.example.test/api/feed", "auth": {"kind": "chrome_session"}},
+                    "contract": {"status": 200, "content_type": "json", "required_keys": ["items"]},
+                }
+            },
+        },
+        sites_dir=tmp_path,
+        merge=False,
+    )
+
+    class _Tab:
+        tab_id = "t1"
+        def goto(self, _u): return self
+        def diff(self): return ""
+        def close(self): return None
+
+    class _Cua:
+        def createBrowserTab(self, *_a, **_kw): return _Tab()
+
+    class _Sess:
+        cua = _Cua()
+
+    class _Browser:
+        def bg_fetch(self, _u, _o):
+            return {"ok": False, "status": 404, "contentType": "text/html", "body": "missing"}
+        def start_network_capture(self, _tid, _opts):
+            return {"ok": True}
+        def stop_network_capture(self, _tid):
+            return {"records": [], "blockedWrites": [{"method": "DELETE", "url": "https://bw.example.test/api/feed"}]}
+
+    rt = object.__new__(FasterMacUseRuntime)
+    rt.browser = _Browser()
+    rt._get_agent_session = lambda _aid="default": _Sess()
+    rt._lazy_site_tab_fetch = lambda _d, _u, _o: {"ok": False, "status": 404, "contentType": "text/html", "body": "missing"}
+    monkeypatch.setattr(hf, "execute_http_tier1", lambda *_a, **_kw: {"status": 200, "body": "<html></html>"})
+
+    out = json.loads(rt._handle_headlessify_request({"op": "heal", "domain": "bw.example.test", "action": "feed", "force": True}))
+    assert out["ok"] is False
+    assert out["diagnostics"]["feed"].get("became_write") is True
+
+
+def test_site_serve_rejects_malformed_pages_and_mcp_int_params(tmp_path: Path):
+    import urllib.error
+    import urllib.request
+
+    srv = site_serve.create_site_http_server("127.0.0.1", 0, sites_dir=tmp_path)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/v1/call/demo/feed",
+            data=json.dumps({"pages": "not-an-int"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(req, timeout=5)
+        assert exc_info.value.code == 400
+
+        req_mcp = urllib.request.Request(
+            f"http://127.0.0.1:{port}/mcp",
+            data=json.dumps(
+                {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "site_call", "arguments": {"site": "demo", "action": "feed", "pages": "bad"}}}
+            ).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_mcp:
+            urllib.request.urlopen(req_mcp, timeout=5)
+        assert exc_mcp.value.code == 400
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_auto_headlessifier_draft_cap_and_enqueue_exchange(tmp_path: Path):
+    auto = hf.AutoHeadlessifier(sites_dir=tmp_path, enabled=True)
+    for i in range(270):
+        res = auto.record_exchange(
+            {
+                "url": f"https://cap.example.test/api/ep{i}",
+                "method": "GET",
+                "status": 200,
+                "mime_type": "application/json",
+                "response_json": {"items": [{"id": i}]},
+            },
+            page_url="https://cap.example.test/",
+        )
+        assert res["status"] == "draft"
+    assert len(auto._drafts) <= 256
+    assert auto.enqueue_exchange({"url": "https://cap.example.test/api/ep0", "method": "POST", "status": 200}, page_url="https://cap.example.test/") is True
