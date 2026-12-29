@@ -41,7 +41,7 @@ try:
     import tiktoken as _tiktoken
 
     _ENC = _tiktoken.get_encoding("o200k_base")
-except Exception:
+except ImportError:
     _ENC = None
 
 
