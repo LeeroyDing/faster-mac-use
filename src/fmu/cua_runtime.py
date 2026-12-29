@@ -5148,23 +5148,27 @@ class FasterMacUseRuntime:
             )
 
     def _close_warm_site_tabs(self, *, max_age: float | None = 60.0, timeout_s: float | None = None) -> None:
-        now = time.monotonic()
-        with self._global_lock:
-            expired: list[tuple[str, Any]] = []
-            for dom, (handle, ts) in list(self._site_warm_tabs.items()):
-                alive = self.browser._is_session_alive(self.browser._tabs.get(getattr(handle, "tab_id", "")))
-                if not alive or max_age is None or (now - ts) >= max_age:
-                    self._site_warm_tabs.pop(dom, None)
-                    if alive:
-                        expired.append((dom, handle))
-            while len(self._site_warm_tabs) > 4:
-                oldest_dom = min(self._site_warm_tabs, key=lambda k: self._site_warm_tabs[k][1])
-                handle, _ = self._site_warm_tabs.pop(oldest_dom)
-                expired.append((oldest_dom, handle))
-        if not expired:
+        if timeout_s == 0.0 and max_age is None:
+            with self._global_lock:
+                self._site_warm_tabs.clear()
             return
 
-        def _close_all() -> None:
+        def inspect_and_close() -> None:
+            now = time.monotonic()
+            with self._global_lock:
+                expired: list[tuple[str, Any]] = []
+                for dom, (handle, ts) in list(self._site_warm_tabs.items()):
+                    alive = self.browser._is_session_alive(
+                        self.browser._tabs.get(getattr(handle, "tab_id", ""))
+                    )
+                    if not alive or max_age is None or (now - ts) >= max_age:
+                        self._site_warm_tabs.pop(dom, None)
+                        if alive:
+                            expired.append((dom, handle))
+                while len(self._site_warm_tabs) > 4:
+                    oldest_dom = min(self._site_warm_tabs, key=lambda k: self._site_warm_tabs[k][1])
+                    handle, _ = self._site_warm_tabs.pop(oldest_dom)
+                    expired.append((oldest_dom, handle))
             for _dom, handle in expired:
                 try:
                     handle.close()
@@ -5172,13 +5176,13 @@ class FasterMacUseRuntime:
                     pass
 
         if timeout_s is None:
-            _close_all()
+            inspect_and_close()
             return
         import threading
 
-        closer = threading.Thread(target=_close_all, name="fmu-warm-tab-close", daemon=True)
-        closer.start()
-        closer.join(timeout=max(0.0, float(timeout_s)))
+        task = threading.Thread(target=inspect_and_close, name="fmu-warm-tab-close", daemon=True)
+        task.start()
+        task.join(timeout=max(0.0, float(timeout_s)))
 
     def _lazy_site_tab_fetch(self, domain: str, url: str, opts: dict[str, Any]) -> dict[str, Any]:
         """Reuse a warm per-host background Agent tab for T3 page_fetch without leaking tabs."""
@@ -5926,7 +5930,7 @@ class FasterMacUseRuntime:
     def shutdown(self) -> None:
         from fmu.telemetry import flush_telemetry
 
-        self._close_warm_site_tabs(max_age=None, timeout_s=2.0)
+        self._close_warm_site_tabs(max_age=None, timeout_s=0.0)
         self.browser.shutdown()
         self.mac.shutdown()
         self._pool.shutdown(wait=False, cancel_futures=True)
@@ -5977,7 +5981,6 @@ def serve_runtime_daemon(socket_path: str = DEFAULT_RUNTIME_SOCK) -> None:
 
     if threading.current_thread() is threading.main_thread():
         def _on_stop_signal(_signum: int, _frame: Any) -> None:
-            stop_ev.set()
             if not in_shutdown:
                 raise _DaemonStopSignal()
 

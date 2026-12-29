@@ -188,13 +188,17 @@ def _snapshot_pid_tree(
     seen = {root_pid, os.getpid()}
     while frontier:
         parent = frontier.pop(0)
+        parent_info = proc_info(parent)
+        if parent_info is None or parent_info.start != snapshot[parent]:
+            continue
         for child in children.get(parent, ()):
             if child in seen:
                 continue
-            seen.add(child)
             info = proc_info(child)
-            if info is not None:
-                snapshot[child] = info.start
+            if info is None or info.ppid != parent:
+                continue
+            seen.add(child)
+            snapshot[child] = info.start
             frontier.append(child)
     return snapshot
 
@@ -203,12 +207,26 @@ def _live_matching_pids(snapshot: dict[int, int]) -> list[int]:
     if not snapshot:
         return []
     self_pid = os.getpid()
+    root_pid = next(iter(snapshot))
     live: list[int] = []
     for pid, expected_start in snapshot.items():
         if pid == self_pid:
             continue
-        info = proc_info(pid)
-        if info is not None and info.start == expected_start:
+        current = pid
+        valid = False
+        while True:
+            info = proc_info(current)
+            if info is None or info.start != snapshot.get(current):
+                break
+            parent = info.ppid
+            if parent not in snapshot:
+                valid = current == root_pid
+                break
+            parent_info = proc_info(parent)
+            if parent_info is None or parent_info.start != snapshot[parent]:
+                break
+            current = parent
+        if valid:
             live.append(pid)
     return live
 
@@ -1255,8 +1273,10 @@ class BrowserEngine:
                 self._headless_empty_since = time.time() if now is None else float(now)
 
     def _force_kill_pw_tree(self, *, grace_s: float = 0.5) -> None:
-        driver_pid = self._pw_driver_pid or _extract_playwright_driver_pid(self._pw)
-        expected_start = self._pw_driver_start if driver_pid == self._pw_driver_pid else None
+        driver_pid = self._pw_driver_pid
+        expected_start = self._pw_driver_start
+        if not isinstance(driver_pid, int) or not isinstance(expected_start, int):
+            return
         snapshot = _snapshot_pid_tree(
             driver_pid,
             include_descendants=not self._is_cdp_chrome,
@@ -1268,14 +1288,17 @@ class BrowserEngine:
         if self._worker_tid and threading.get_ident() != self._worker_tid:
             self._run_sync(self._evict_dead_browser)
             return
-        driver_pid = self._pw_driver_pid or _extract_playwright_driver_pid(self._pw)
-        expected_start = self._pw_driver_start if driver_pid == self._pw_driver_pid else None
+        driver_pid = self._pw_driver_pid
+        expected_start = self._pw_driver_start
         is_cdp = self._is_cdp_chrome
-        pid_snapshot = _snapshot_pid_tree(
-            driver_pid,
-            include_descendants=not is_cdp,
-            expected_start=expected_start,
-        )
+        if not isinstance(driver_pid, int) or not isinstance(expected_start, int):
+            pid_snapshot = {}
+        else:
+            pid_snapshot = _snapshot_pid_tree(
+                driver_pid,
+                include_descendants=not is_cdp,
+                expected_start=expected_start,
+            )
         # Playwright teardown is independent of extension reconnects.
         with self._state_lock:
             for tid, sess in list(self._tabs.items()):
@@ -7111,17 +7134,19 @@ class BrowserEngine:
                 self._ext_bridge_inst = None
 
     def shutdown(self, timeout_s: float = 5.0) -> None:
+        on_worker = threading.get_ident() == self._worker_tid
+        ev: threading.Event | None = None
         with self._shutdown_lock:
             if self._shutdown_done:
                 return
             self._shutdown_done = True
-        if threading.get_ident() == self._worker_tid:
+            if not on_worker and self._worker.is_alive():
+                ev = threading.Event()
+                self._cmd_q.put((partial(copy_context().run, self._shutdown_inner), ev, []))
+        if on_worker:
             self._shutdown_inner()
             return
-        if self._worker.is_alive():
-            ev = threading.Event()
-            box: list[Any] = []
-            self._cmd_q.put((partial(copy_context().run, self._shutdown_inner), ev, box))
+        if ev is not None:
             finished = ev.wait(timeout=max(0.1, float(timeout_s)))
             if not finished:
                 self._cancel_pending_preview()

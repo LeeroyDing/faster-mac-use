@@ -1377,6 +1377,7 @@ run().catch(e => { console.error(e); process.exit(1); });
             eng._raw_browser = _FakePlaywrightBrowser()
             eng._pw = _FailingStopPw(driver)
             eng._pw_driver_pid = driver.pid
+            eng._pw_driver_start = snap[driver.pid]
             eng._is_cdp_chrome = False
             eng._evict_dead_browser()
             driver.wait(timeout=3.0)
@@ -1390,6 +1391,7 @@ run().catch(e => { console.error(e); process.exit(1); });
             eng._raw_browser = _FakePlaywrightBrowser()
             eng._pw = _FailingStopPw(cdp_driver)
             eng._pw_driver_pid = cdp_driver.pid
+            eng._pw_driver_start = _snapshot_pid_tree(cdp_driver.pid, include_descendants=False)[cdp_driver.pid]
             eng._is_cdp_chrome = True
             eng._evict_dead_browser()
             cdp_driver.wait(timeout=3.0)
@@ -1467,6 +1469,7 @@ run().catch(e => { console.error(e); process.exit(1); });
             self.assertIn(child_pid, snap)
 
             eng._pw_driver_pid = proc.pid
+            eng._pw_driver_start = snap[proc.pid]
             eng._is_cdp_chrome = False
             eng._ext_bridge_inst = _StubBridge()  # type: ignore[assignment]
 
@@ -1599,6 +1602,36 @@ run().catch(e => { console.error(e); process.exit(1); });
                 _snapshot_pid_tree(99999, include_descendants=False, expected_start=2000),
                 {99999: 2000},
             )
+
+    def test_snapshot_pid_tree_rejects_reparented_descendant(self) -> None:
+        from unittest.mock import patch
+        from fmu.browser_engine import _snapshot_pid_tree
+        from fmu.sessions import ProcInfo
+
+        records = {
+            100: ProcInfo(pid=100, ppid=1, name="driver", start=10),
+            200: ProcInfo(pid=200, ppid=1, name="replacement", start=20),
+        }
+        with patch("fmu.browser_engine.proc_info", side_effect=lambda pid: records.get(pid)):
+            with patch("fmu.browser_engine.subprocess.check_output", return_value="200 100\n"):
+                self.assertEqual(
+                    _snapshot_pid_tree(100, include_descendants=True, expected_start=10),
+                    {100: 10},
+                )
+
+    def test_cleanup_skips_driver_when_original_identity_missing(self) -> None:
+        from unittest.mock import patch
+        from fmu.browser_engine import BrowserEngine
+
+        eng = BrowserEngine()
+        eng._pw_driver_pid = 123
+        eng._pw_driver_start = None
+        try:
+            with patch("fmu.browser_engine._snapshot_pid_tree") as snap:
+                eng._force_kill_pw_tree(grace_s=0.01)
+                snap.assert_not_called()
+        finally:
+            eng.shutdown(timeout_s=1.0)
 
     def test_run_sync_rejects_work_after_shutdown_started(self) -> None:
         from fmu.browser_engine import BrowserEngine
