@@ -1780,6 +1780,17 @@ class BrowserEngine:
                                 raise RuntimeError("Tab reuse interrupted during binding confirmation") from exc
                             if accepted and not receipt.get("bound"):
                                 raise RuntimeError("Tab reuse interrupted before binding")
+                elif ext_res.get("reused"):
+                    from fmu.request import orca_context_var
+
+                    orca_ctx = orca_context_var.get()
+                    if not orca_ctx and rpc_params.get("owner"):
+                        for cl in self.clients.live():
+                            if cl.owner == rpc_params["owner"] and cl.orca_context:
+                                orca_ctx = cl.orca_context
+                                break
+                    if orca_ctx:
+                        TabLedger().attach_orca(tab_key(ext_page.profile_id, ext_chrome_tid), orca_ctx)
                 targets = _recycle_targets.get()
                 if targets is not None and ext_res.get("recycleGuard"):
                     targets[ext_page] = (tid, ext_res["recycleClient"], ext_res["recycleGuard"])

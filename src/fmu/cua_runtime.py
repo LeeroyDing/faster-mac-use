@@ -5396,7 +5396,7 @@ class FasterMacUseRuntime:
             TabLedger().end_host(ident.host_pid, ident.host_start)
             self._seen_hosts.discard((ident.host_pid, ident.host_start))
             return f"# fmu session end recorded host={ident.harness}:{ident.host_pid}"
-        orca_ctx = resolve_orca_context(req)
+        orca_ctx = resolve_orca_context(req, host_pid=ident.host_pid if ident is not None else None)
         orca_tok = orca_context_var.set(orca_ctx)
         if ident is None:
             try:
