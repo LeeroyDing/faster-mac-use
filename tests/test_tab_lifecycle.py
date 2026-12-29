@@ -1522,7 +1522,7 @@ run().catch(e => { console.error(e); process.exit(1); });
     def test_daemon_shutdown_and_sigterm_reap_real_headless_playwright_tree(self) -> None:
         import signal as _sig
         import socket as _sock
-        from fmu.browser_engine import _live_matching_pids, _snapshot_pid_tree
+        from fmu.browser_engine import _live_tracked_pids, _snapshot_pid_tree
         from fmu.sessions import proc_info
 
         def _send_sock(sock_path: str, payload: dict[str, Any], timeout: float = 20.0) -> str:
@@ -1586,18 +1586,18 @@ run().catch(e => { console.error(e); process.exit(1); });
                         reply = _send_sock(sock_path, {"shutdown_daemon": True, "force": True})
                         self.assertEqual(reply, "# fmu daemon stopped")
                         # Playwright/Chromium children must already be dead when shutdown_daemon replies.
-                        self.assertEqual(_live_matching_pids(descendants), [])
+                        self.assertEqual(_live_tracked_pids(descendants, list(descendants)), [])
                     else:
                         proc.send_signal(_sig.SIGTERM)
 
                     self.assertEqual(proc.wait(timeout=10.0), 0)
-                    self.assertEqual(_live_matching_pids(descendants), [])
+                    self.assertEqual(_live_tracked_pids(descendants, list(descendants)), [])
                     self.assertFalse(Path(sock_path).exists())
                 finally:
                     if proc.poll() is None:
                         proc.kill()
                         proc.wait(timeout=3.0)
-                    for pid in _live_matching_pids(descendants):
+                    for pid in _live_tracked_pids(descendants, list(descendants)):
                         try:
                             os.kill(pid, _sig.SIGKILL)
                         except OSError:
