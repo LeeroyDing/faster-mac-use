@@ -5256,6 +5256,7 @@ class FasterMacUseRuntime:
         if op == "heal":
             from fmu.site_compiler import heal_site
             from fmu.site_browser import login
+            from fmu import site_heal
 
             site_arg = str(spec.get("domain") or spec.get("site") or "").strip()
             action_arg = str(spec.get("action") or "").strip() or None
@@ -5270,11 +5271,44 @@ class FasterMacUseRuntime:
                 def relogin(endpoint: str) -> bool:
                     return login(login_cua, endpoint, login_url, service)
 
+            def rerecord():
+                if not adapter:
+                    return {}
+                dom_h = str(adapter.get("domain") or site_arg)
+                target_action = action_arg or next(
+                    (k for k, v in (adapter.get("actions") or {}).items() if isinstance(v, dict) and v.get("side_effect", "read") == "read"),
+                    None,
+                )
+                if not target_action:
+                    return {}
+
+                def _chrome_capture(target_url: str, capture_opts: dict[str, Any]) -> list[dict[str, Any]]:
+                    agent_s = self._get_agent_session("default")
+                    tab = agent_s.cua.createBrowserTab("chrome", "about:blank", {"sessionLabel": "Agent", "ephemeral": True})
+                    try:
+                        self.browser.start_network_capture(tab.tab_id, capture_opts)
+                        tab.goto(target_url).diff()
+                        stopped = self.browser.stop_network_capture(tab.tab_id)
+                        return list(stopped.get("records") or [])
+                    finally:
+                        tab.close()
+
+                recap = site_heal.recapture_site_action(adapter, target_action, capture_fn=_chrome_capture)
+                if recap.get("became_write"):
+                    return recap
+                if recap.get("ok") and isinstance(recap.get("action"), dict):
+                    return {dom_h: {"actions": {target_action: recap["action"]}}}
+                return {}
+
             res = heal_site(
                 site_arg,
                 action_arg,
                 args=heal_args,
                 relogin=relogin,
+                rerecord=rerecord,
+                rescan_fetch_fn=lambda u: execute_http_tier1(u, method="GET", timeout_s=10.0),
+                enforce_cooldown=not bool(spec.get("force")),
+                force=bool(spec.get("force")),
                 bg_fetch_fn=self.browser.bg_fetch,
                 tab_fetch_fn=self._lazy_site_tab_fetch,
             )
@@ -5291,7 +5325,11 @@ class FasterMacUseRuntime:
                 }
                 if spec.get("ephemeral"):
                     tab_opts["ephemeral"] = True
-                th = agent_s.cua.createBrowserTab(mode, str(spec["url"]), tab_opts)
+                # Create an about:blank tab and attach CDP capture before the
+                # first navigation. Starting on the target URL loses the
+                # initial document XHR/fetch traffic.
+                target_url = str(spec["url"])
+                th = agent_s.cua.createBrowserTab(mode, "about:blank", tab_opts)
                 tab_ref = th.tab_id
             elif tab_ref and str(tab_ref).isdigit():
                 agent_s = self._get_agent_session("default")
@@ -5300,6 +5338,9 @@ class FasterMacUseRuntime:
             if not tab_ref:
                 return json.dumps({"ok": False, "error": "startCapture requires 'tabId' or 'url'"})
             res = self.browser.start_network_capture(str(tab_ref), spec)
+            if spec.get("url") and not spec.get("tabId") and not spec.get("tab"):
+                agent_s = self._get_agent_session("default")
+                agent_s.cua.getTab(str(tab_ref)).goto(target_url).diff()
             return json.dumps(res, ensure_ascii=False)
 
         if op in ("stopcapture", "stop_capture"):
@@ -5310,7 +5351,7 @@ class FasterMacUseRuntime:
                 res = self.browser.stop_network_capture(tab_ref)
             finally:
                 if spec.get("closeTab"):
-                    self.browser.close_tab(tab_ref)
+                    self.browser.close_tab(tab_ref, force=True)
             return json.dumps(res, ensure_ascii=False)
 
         return json.dumps({"ok": False, "error": f"Unknown headlessify op: {op}"})
@@ -5517,6 +5558,15 @@ class FasterMacUseRuntime:
 
         if "liveView" in req:
             return self.mac.execute({"liveView": bool(req["liveView"])})
+
+        if "livePreview" in req:
+            return self.mac.execute({"livePreview": bool(req["livePreview"])})
+
+        if "popover" in req:
+            return self.mac.execute({"popover": bool(req["popover"])})
+
+        if "selectSession" in req:
+            return self.mac.execute({"selectSession": str(req["selectSession"])})
 
         if req.get("menuOutline") or req.get("menuAction"):
             return self.mac.execute({k: req[k] for k in ("menuOutline", "menuAction") if req.get(k)})

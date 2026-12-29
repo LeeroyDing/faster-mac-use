@@ -334,6 +334,8 @@ class BrowserEngine:
         self._preview_lock = threading.Lock()
         self._preview_seq: int = 0
         self._preview_timer: threading.Timer | None = None
+        self._last_preview_capture_mono: float = 0.0
+        self._pending_preview_meta: dict[str, Any] | None = None
         self._on_tabs_pruned: Callable[[], None] | None = None
         self._closed_tabs_lock = threading.Lock()
         self._recorded_reaped_keys: set[tuple[str, int, int]] = set()
@@ -349,6 +351,7 @@ class BrowserEngine:
     def _cancel_pending_preview(self) -> int:
         with self._preview_lock:
             self._preview_seq += 1
+            self._pending_preview_meta = None
             if self._preview_timer is not None:
                 self._preview_timer.cancel()
                 self._preview_timer = None
@@ -360,6 +363,7 @@ class BrowserEngine:
         *,
         target: str,
         op: str,
+        agent: str = "default",
         cur_info: dict[str, Any] | None = None,
         is_headless: bool = False,
         delay_s: float = 0.035,
@@ -369,48 +373,81 @@ class BrowserEngine:
         cx = int(cur_info["x"]) if cur_info and cur_info.get("x") is not None else None
         cy = int(cur_info["y"]) if cur_info and cur_info.get("y") is not None else None
         cl = str(cur_info.get("label") or cur_info.get("uid") or "") if cur_info else None
+        meta = {
+            "sess": sess,
+            "target": target,
+            "op": op,
+            "agent": agent,
+            "cx": cx,
+            "cy": cy,
+            "cl": cl,
+            "is_headless": is_headless,
+        }
+
+        def _arm_timer_locked(wait_s: float) -> None:
+            if self._preview_timer is not None:
+                return
+            seq = self._preview_seq
+
+            def _enqueue_if_current() -> None:
+                with self._preview_lock:
+                    self._preview_timer = None
+                    if seq != self._preview_seq or self._pending_preview_meta is None:
+                        return
+                    if is_user_stopped() or not _preview_enabled():
+                        self._pending_preview_meta = None
+                        return
+                    if not self._cmd_q.empty():
+                        _arm_timer_locked(0.15)
+                        return
+                self._cmd_q.put((_capture_on_worker, None, None))
+
+            tmr = threading.Timer(max(0.01, wait_s), _enqueue_if_current)
+            tmr.daemon = True
+            self._preview_timer = tmr
+            tmr.start()
 
         def _capture_on_worker() -> None:
             with self._preview_lock:
-                if seq != self._preview_seq:
+                cur = self._pending_preview_meta
+                if cur is None:
                     return
-            if not self._cmd_q.empty() or is_user_stopped():
+                if is_user_stopped() or not _preview_enabled():
+                    self._pending_preview_meta = None
+                    return
+                if not self._cmd_q.empty():
+                    _arm_timer_locked(0.15)
+                    return
+                self._pending_preview_meta = None
+            cur_sess = cur["sess"]
+            if cur_sess not in self._tabs.values() or not self._is_session_alive(cur_sess):
                 return
-            if sess not in self._tabs.values() or not self._is_session_alive(sess):
-                return
-            p_path = sess.capture_viewport_preview()
+            p_path = cur_sess.capture_viewport_preview()
+            with self._preview_lock:
+                self._last_preview_capture_mono = time.monotonic()
             if p_path:
                 notify_menubar_status(
                     "frame",
                     surface="web",
-                    target=target,
-                    op=op,
-                    cursor_x=cx,
-                    cursor_y=cy,
-                    cursor_label=cl,
-                    win_w=sess.last_vw,
-                    win_h=sess.last_vh,
+                    target=cur["target"],
+                    op=cur["op"],
+                    agent=cur["agent"],
+                    cursor_x=cur["cx"],
+                    cursor_y=cur["cy"],
+                    cursor_label=cur["cl"],
+                    win_w=cur_sess.last_vw,
+                    win_h=cur_sess.last_vh,
                     preview_path=p_path,
-                    is_headless=is_headless,
+                    is_headless=cur["is_headless"],
                 )
 
-        def _enqueue_if_current() -> None:
-            with self._preview_lock:
-                if seq != self._preview_seq:
-                    return
-                self._preview_timer = None
-            if self._cmd_q.empty() and not is_user_stopped():
-                self._cmd_q.put((_capture_on_worker, None, None))
-
         with self._preview_lock:
-            self._preview_seq += 1
-            seq = self._preview_seq
+            self._pending_preview_meta = meta
             if self._preview_timer is not None:
-                self._preview_timer.cancel()
-            tmr = threading.Timer(delay_s, _enqueue_if_current)
-            tmr.daemon = True
-            self._preview_timer = tmr
-            tmr.start()
+                return
+            elapsed = time.monotonic() - self._last_preview_capture_mono
+            wait_s = max(delay_s, 0.50 - elapsed) if self._last_preview_capture_mono > 0 else delay_s
+            _arm_timer_locked(wait_s)
 
     @property
     def _ext_bridge(self) -> ExtensionWebSocketBridge:
@@ -526,13 +563,27 @@ class BrowserEngine:
                         if s.is_extension and getattr(s._raw_page, "chrome_tab_id", None) == chrome_tid:
                             page_u = str(s.last_url or "")
                             break
-                self.auto_headlessifier.on_json_endpoint_hint(
-                    u,
-                    method=str(msg.get("method") or "GET"),
-                    status=int(msg.get("status") or 200),
-                    mime_type=str(msg.get("mimeType") or "application/json"),
-                    page_url=page_u,
-                )
+                verb = str(msg.get("method") or "GET").upper()
+                if msg.get("requestBody") is not None or verb == "POST":
+                    self.auto_headlessifier.record_exchange(
+                        {
+                            "url": u,
+                            "method": verb,
+                            "status": int(msg.get("status") or 200),
+                            "mime_type": str(msg.get("mimeType") or "application/json"),
+                            "request_body": msg.get("requestBody"),
+                            "response_json": msg.get("responseJson"),
+                        },
+                        page_url=page_u,
+                    )
+                else:
+                    self.auto_headlessifier.on_json_endpoint_hint(
+                        u,
+                        method=verb,
+                        status=int(msg.get("status") or 200),
+                        mime_type=str(msg.get("mimeType") or "application/json"),
+                        page_url=page_u,
+                    )
             return
         if mtype == "networkCapture":
             chrome_tid = msg.get("tabId")
@@ -572,11 +623,17 @@ class BrowserEngine:
         if not p_path:
             return
         chrome_tid = msg.get("tabId")
+        profile_id = msg.get("profileId") or ""
         matched_sess: BrowserTabSession | None = None
-        for s in list(self._tabs.values()):
-            if s.is_extension and getattr(s._raw_page, "chrome_tab_id", None) == chrome_tid:
-                matched_sess = s
-                break
+        with self._state_lock:
+            for s in list(self._tabs.values()):
+                if (
+                    s.is_extension
+                    and getattr(s._raw_page, "chrome_tab_id", None) == chrome_tid
+                    and getattr(s._raw_page, "profile_id", "") == profile_id
+                ):
+                    matched_sess = s
+                    break
         vw = int(msg.get("vw") or (matched_sess.last_vw if matched_sess else 1280) or 1280)
         vh = int(msg.get("vh") or (matched_sess.last_vh if matched_sess else 800) or 800)
         if matched_sess is not None:
@@ -586,12 +643,15 @@ class BrowserEngine:
             if vh > 60:
                 matched_sess.last_vh = vh
             target_label = _short_menubar_target(matched_sess.last_url)
+            agent_label = matched_sess.group_name or "Agent"
         else:
             target_label = "Chrome"
+            agent_label = "Agent"
         notify_menubar_status(
             "frame",
             surface="web",
             target=target_label,
+            agent=agent_label,
             preview_path=p_path,
             win_w=vw,
             win_h=vh,
@@ -623,6 +683,7 @@ class BrowserEngine:
                 "frame",
                 surface="web",
                 target=_short_menubar_target(url_hint or sess.last_url),
+                agent=sess.group_name or "Agent",
                 preview_path=p_path,
                 win_w=vw,
                 win_h=vh,
@@ -919,8 +980,6 @@ class BrowserEngine:
             if item is None:
                 break
             fn, ev, box = item
-            if ev is None and not self._cmd_q.empty():
-                continue
             try:
                 result, error = fn(), None
             except Exception as exc:
@@ -4770,6 +4829,7 @@ class BrowserEngine:
                     "maxEvents": int(spec.get("maxEvents") or 150),
                     "maxBodyChars": int(spec.get("maxBodyChars") or 524288),
                     "includeBodies": bool(spec.get("includeBodies", True)),
+                    "readGuard": bool(spec.get("readGuard", False)),
                 },
                 timeout=10.0,
             )
@@ -5477,7 +5537,6 @@ class BrowserEngine:
             "op": mb_op,
             "agent": self.group_title(agent_id),
             "step_count": len(steps),
-            "preview_path": initial_prev,
             "win_w": initial_vw,
             "win_h": initial_vh,
             "is_headless": initial_hl,
@@ -5536,7 +5595,6 @@ class BrowserEngine:
         mb_op: str,
         done_payload: dict[str, Any],
     ) -> str:
-        self._cancel_pending_preview()
         options = {k: req[k] for k in ("observe", "abortOnModal") if k in req}
         if len(steps) > 1 and req.get("abortOnModal", True):
             options.update(batchId=str(time.monotonic_ns()), totalSteps=len(steps))
@@ -5851,6 +5909,8 @@ class BrowserEngine:
         checks: list[dict[str, Any]] | None = None,
     ) -> str:
         guard_options = dict(options or {})
+        if not _preview_enabled():
+            guard_options["skipPreview"] = True
         if guarded:
             guard_options["guarded"] = True
         if form_target or has_form_steps(req.get("steps") or []):
@@ -6785,12 +6845,13 @@ class BrowserEngine:
         sess.last_vh = vh
 
         target_short = _short_menubar_target(sess.last_url)
+        agent_title = self.group_title(agent_id)
         done_payload.update(
             {
                 "surface": "web",
                 "target": target_short,
                 "op": final_op,
-                "agent": agent_id,
+                "agent": agent_title,
                 "step_count": len(active_steps),
                 "cursor_x": int(cur_info["x"]) if cur_info and cur_info.get("x") is not None else None,
                 "cursor_y": int(cur_info["y"]) if cur_info and cur_info.get("y") is not None else None,
@@ -6807,6 +6868,7 @@ class BrowserEngine:
                 sess,
                 target=target_short,
                 op=final_op,
+                agent=agent_title,
                 cur_info=cur_info,
                 is_headless=is_headless_tab,
             )

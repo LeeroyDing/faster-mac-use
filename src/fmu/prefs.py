@@ -89,6 +89,30 @@ def load_prefs() -> dict[str, Any]:
     return _cache[2]
 
 
+def save_prefs(updates: dict[str, Any]) -> dict[str, Any]:
+    global _cache
+    path = prefs_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    merged: dict[str, Any] = {}
+    if path.is_file():
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                merged = loaded
+        except (OSError, ValueError):
+            merged = {}
+    for k, v in updates.items():
+        if v is None:
+            merged.pop(k, None)
+        else:
+            merged[k] = v
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(merged, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+    _cache = (str(path), path.stat().st_mtime, dict(merged))
+    return merged
+
+
 def get_profile_prefs() -> tuple[str, dict[str, str]]:
     """Return (default_profile_id_or_label, {profile_id: label}) from ~/.fmu/prefs.json + env."""
     prefs = load_prefs()

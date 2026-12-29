@@ -320,6 +320,9 @@ def execute_via_daemon(
     )
     is_control = (not has_action_payload) and (
         "liveView" in req
+        or "livePreview" in req
+        or "popover" in req
+        or "selectSession" in req
         or "menuAction" in req
         or "menuOutline" in req
         or req.get("listTabs") not in (None, False)
@@ -360,6 +363,12 @@ def execute_via_daemon(
         return highlight_target_window()
     if "liveView" in req:
         return MacNativeEngine().execute({"liveView": bool(req["liveView"])})
+    if "livePreview" in req:
+        return MacNativeEngine().execute({"livePreview": bool(req["livePreview"])})
+    if "popover" in req:
+        return MacNativeEngine().execute({"popover": bool(req["popover"])})
+    if "selectSession" in req:
+        return MacNativeEngine().execute({"selectSession": str(req["selectSession"])})
     if req.get("menuOutline") or req.get("menuAction"):
         return MacNativeEngine().execute({k: req[k] for k in ("menuOutline", "menuAction") if req.get(k)})
     if req.get("togglePreview"):
@@ -760,6 +769,8 @@ Native macOS
   fmu annotate --clear [--app NAME | --session ID]   Clear marks on the native HUD or an open tab
   fmu --highlight         Flash neon highlight border around active target window on screen
   fmu --live-view on|off  Show or permanently hide the floating Live View monitor (saved in ~/.fmu/prefs.json)
+  fmu preview off|on|status
+                          Disable/enable live preview capture globally (saved in ~/.fmu/prefs.json) or inspect status
   fmu --stop              Immediately stop active fmu agent work (same as menu bar Stop)
   fmu --resume            Clear user stop latch and resume fmu (same as menu bar Resume)
 
@@ -804,6 +815,8 @@ def _should_emit_tty_update_notice(argv: list[str]) -> bool:
         "--bench",
         "site",
         "--site",
+        "recipe",
+        "--recipe",
         "opencli",
         "--opencli",
         "headlessify",
@@ -1165,6 +1178,11 @@ def _run_site_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
         "  fmu site delete <site>\n"
         "  fmu site mcp [--sites SITE ...]\n"
         "  fmu site heal <site> [action] [--json]\n"
+        "  fmu site revert <site> [action] [--json]\n"
+        "  fmu site auth status [--full] [--json] | refresh [--force] [--json]\n"
+        "  fmu site client <site> [--lang py|ts] [-o file]\n"
+        "  fmu site serve [--host 127.0.0.1] [--port 8788] [--sites SITE ...]\n"
+        "  fmu recipe draft <session-log> [--name NAME] [--json]\n"
         "  fmu bench <site> [action] [--arg NAME VALUE ...] [--runs 3] [--json] [--markdown] [--svg out.svg]\n"
     )
     if not argv or argv[0] in ("-h", "--help", "help"):
@@ -1254,13 +1272,28 @@ def _run_site_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
         parser.add_argument("url")
         parser.add_argument("--name", default=None)
         parser.add_argument("--from-har", dest="from_har", default=None)
+        parser.add_argument("--diff-runs", dest="diff_runs", default=None)
+        parser.add_argument("--wait", action="store_true", help="Capture without interactive stdin")
+        parser.add_argument("--duration", type=float, default=None, help="Capture for this many seconds")
         parser.add_argument("--json", action="store_true", dest="json_output")
         args = parser.parse_args(rest)
         from fmu.headlessify import execute_http_tier1, save_adapter
-        from fmu.site_compiler import compile_har, compile_samples
+        from fmu.site_compiler import compile_differential, compile_har, compile_samples
 
         observations = {}
-        if args.from_har:
+        if args.diff_runs:
+            spec = json.loads(Path(args.diff_runs).expanduser().read_text(encoding="utf-8"))
+            adapter = compile_differential(
+                (spec["run1"]["event"], spec["run1"]["args"]),
+                (spec["run2"]["event"], spec["run2"]["args"]),
+                holdout_args=spec.get("holdout"),
+                execute_fn=(lambda m, u, h, b: execute_http_tier1(u, method=m, headers=h, body=b)) if spec.get("holdout") else None,
+                name=args.name,
+            )
+            compiled = {adapter["domain"]: adapter}
+            for act_name in adapter["actions"]:
+                observations[adapter["domain"], act_name] = {"ms": 0, "est_tokens": 1}
+        elif args.from_har:
             compiled = compile_har(args.from_har, name=args.name, observations=observations)
         else:
             # Fast zero-tab path when URL is already a direct JSON endpoint (T1 HTTP -> T2 MV3 bgFetch).
@@ -1307,10 +1340,13 @@ def _run_site_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
                 try:
                     sys.stderr.write(f'Learning network on Agent tab "{tab_id}". Press Enter to stop capture...\n')
                     sys.stderr.flush()
-                    try:
-                        input()
-                    except (EOFError, KeyboardInterrupt):
-                        pass
+                    if args.duration is not None:
+                        time.sleep(max(0.0, args.duration))
+                    elif not args.wait and sys.stdin.isatty():
+                        try:
+                            input()
+                        except (EOFError, KeyboardInterrupt):
+                            pass
                     stopped = json.loads(
                         execute_via_daemon({"headlessify": {"op": "stopCapture", "tabId": tab_id, "closeTab": True}}, entry)
                     )
@@ -1381,7 +1417,16 @@ def _run_site_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
         try:
             if os.environ.get("FMU_HOME") or os.environ.get("FMU_SITES_DIR"):
                 from fmu.site_compiler import heal_site
-                result = heal_site(site_name, action_name, args=heal_args)
+                from fmu.headlessify import execute_http_tier1
+                # Keep the same drift-heal callback contract as daemon mode
+                # when custom site storage forces local execution.
+                result = heal_site(
+                    site_name,
+                    action_name,
+                    args=heal_args,
+                    rescan_fetch_fn=lambda u: execute_http_tier1(u, method="GET", timeout_s=10.0),
+                    rerecord=lambda: {},
+                )
             else:
                 request = {"headlessify": {"op": "heal", "domain": site_name}}
                 if action_name:
@@ -1399,6 +1444,91 @@ def _run_site_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
             return 1
         sys.stdout.write(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
         return 0 if result.get("ok") else 1
+
+    if sub == "revert":
+        from fmu.site_heal import revert_heal
+
+        if not rest or rest[0] in ("-h", "--help"):
+            sys.stdout.write("Usage: fmu site revert <site> [action] [--json]\n")
+            return 0 if rest else 2
+        site_arg = rest[0]
+        action_arg = next((t for t in rest[1:] if not t.startswith("--")), None)
+        res = revert_heal(site_arg, action_arg)
+        sys.stdout.write(json.dumps(res, ensure_ascii=False, indent=2) + "\n")
+        return 0 if res.get("ok") else 1
+
+    if sub == "auth":
+        from fmu.site_auth import auth_refresh, auth_status
+
+        if not rest or rest[0] in ("-h", "--help"):
+            sys.stdout.write("Usage: fmu site auth status [--full] [--json] | refresh [--force] [--json]\n")
+            return 0 if rest else 2
+        auth_sub = rest[0]
+        auth_rest = rest[1:]
+        sites_filter = [t for t in auth_rest if not t.startswith("--")] or None
+        if auth_sub == "status":
+            rows = auth_status(sites_filter, full="--full" in auth_rest)
+            sys.stdout.write(json.dumps(rows, ensure_ascii=False, indent=2) + "\n")
+            return 0
+        if auth_sub == "refresh":
+            res = auth_refresh(sites_filter, force="--force" in auth_rest)
+            sys.stdout.write(json.dumps(res, ensure_ascii=False, indent=2) + "\n")
+            return 0 if res.get("ok") else 1
+        sys.stderr.write("Usage: fmu site auth status [--full] [--json] | refresh [--force] [--json]\n")
+        return 2
+
+    if sub == "client":
+        from fmu.headlessify import load_adapter
+        from fmu.site_codegen import generate_python_client, generate_typescript_client
+
+        if not rest or rest[0] in ("-h", "--help"):
+            sys.stdout.write("Usage: fmu site client <site> [--lang py|ts] [-o file]\n")
+            return 0 if rest else 2
+        site_arg = rest[0]
+        lang = "py"
+        if "--lang" in rest and rest.index("--lang") + 1 < len(rest):
+            lang = rest[rest.index("--lang") + 1].lower()
+        out_file = rest[rest.index("-o") + 1] if ("-o" in rest and rest.index("-o") + 1 < len(rest)) else None
+        adapter = load_adapter(site_arg)
+        if not adapter:
+            sys.stderr.write(f"Error: No site adapter found for '{site_arg}'\n")
+            return 1
+        try:
+            code = generate_typescript_client(adapter) if lang in ("ts", "typescript") else generate_python_client(adapter)
+        except ValueError as exc:
+            sys.stderr.write(f"Error: {exc}\n")
+            return 1
+        if out_file:
+            Path(out_file).expanduser().write_text(code, encoding="utf-8")
+            sys.stdout.write(f'# fmu-site client generated lang={lang} out="{out_file}"\n')
+        else:
+            sys.stdout.write(code)
+        return 0
+
+    if sub == "serve":
+        from fmu.site_serve import create_site_http_server
+
+        if any(item in ("-h", "--help") for item in rest):
+            sys.stdout.write("Usage: fmu site serve [--host 127.0.0.1] [--port 8788] [--sites SITE ...]\n")
+            return 0
+        host = rest[rest.index("--host") + 1] if ("--host" in rest and rest.index("--host") + 1 < len(rest)) else "127.0.0.1"
+        port = int(rest[rest.index("--port") + 1]) if ("--port" in rest and rest.index("--port") + 1 < len(rest)) else 8788
+        selected: list[str] = []
+        if "--sites" in rest:
+            idx = rest.index("--sites") + 1
+            while idx < len(rest) and not rest[idx].startswith("--"):
+                selected.extend(x for x in rest[idx].split(",") if x)
+                idx += 1
+        server = create_site_http_server(host, port, sites=selected or None)
+        sys.stdout.write(f"# fmu-site serve listening on http://{host}:{server.server_address[1]} (OpenAPI: /openapi.json, MCP: /mcp)\n")
+        sys.stdout.flush()
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            server.server_close()
+        return 0
 
     if sub == "delete":
         from fmu.headlessify import delete_adapter
@@ -1699,6 +1829,8 @@ def _run_headlessify_cli(argv: list[str], *, bin_path: Path | None = None) -> in
         p.add_argument("--out", default=None, help="Optional path to save captured trace JSONL")
         p.add_argument("--no-save", action="store_true")
         p.add_argument("--allow-sensitive", action="store_true")
+        p.add_argument("--wait", action="store_true", help="Capture without waiting for interactive stdin")
+        p.add_argument("--duration", type=float, default=None, help="Capture for this many seconds")
         p.add_argument("--json", action="store_true", dest="json_output")
         args = p.parse_args(rest)
         start_spec: dict[str, Any] = {"op": "startCapture", "mode": args.mode}
@@ -1719,10 +1851,13 @@ def _run_headlessify_cli(argv: list[str], *, bin_path: Path | None = None) -> in
         tab_id = str(started.get("tabId") or "t1")
         sys.stderr.write(f'Watching network on tab "{tab_id}". Perform the workflow in Chrome, then press Enter to stop...\n')
         sys.stderr.flush()
-        try:
-            input()
-        except (EOFError, KeyboardInterrupt):
-            pass
+        if args.duration is not None:
+            time.sleep(max(0.0, args.duration))
+        elif not args.wait and sys.stdin.isatty() and args.mode != "headless":
+            try:
+                input()
+            except (EOFError, KeyboardInterrupt):
+                pass
         stopped_raw = execute_via_daemon({"headlessify": {"op": "stopCapture", "tabId": tab_id}}, entry)
         stopped = json.loads(stopped_raw)
         records = stopped.get("records") or []
@@ -1945,6 +2080,21 @@ def _dispatch_cli(bin_path: Path | None, *, help_requested: bool) -> int:
         if help_requested and sys.argv[2:3] in (["heal"], ["mcp"], ["search"], ["install"], ["share"]):
             args = [sys.argv[2], "--help"]
         return _run_site_cli(args, bin_path=bin_path)
+    if command in ("recipe", "--recipe"):
+        from fmu.site_codegen import draft_recipe_from_file
+
+        if not args or args[0] in ("-h", "--help") or args[0] != "draft" or len(args) < 2:
+            sys.stdout.write("Usage: fmu recipe draft <session-log> [--name NAME] [--json]\n")
+            return 0 if (args and args[0] in ("-h", "--help")) else 2
+        log_file = args[1]
+        r_name = args[args.index("--name") + 1] if ("--name" in args and args.index("--name") + 1 < len(args)) else None
+        try:
+            recipe = draft_recipe_from_file(log_file, name=r_name)
+        except (OSError, ValueError) as exc:
+            sys.stderr.write(f"Error: {exc}\n")
+            return 1
+        sys.stdout.write(json.dumps(recipe, ensure_ascii=False, indent=2) + "\n")
+        return 0
     if command in ("opencli", "--opencli"):
         return _run_opencli_cli(args, bin_path=bin_path)
     if command in ("headlessify", "--headlessify"):
@@ -1999,6 +2149,49 @@ def _dispatch_cli(bin_path: Path | None, *, help_requested: bool) -> int:
         from fmu.mac_engine import clear_user_stop
 
         print(clear_user_stop())
+        return 0
+    if len(sys.argv) >= 2 and sys.argv[1] in ("--preview", "preview"):
+        from fmu.browser_cdp import _preview_enabled, _preview_watching_file
+        from fmu.mac_engine import MacNativeEngine, _menubar_socket_path
+        from fmu.prefs import load_prefs, save_prefs
+
+        op = sys.argv[2].lower() if len(sys.argv) >= 3 else "status"
+        if len(sys.argv) > 3 or op not in ("on", "off", "status"):
+            bad_val = " ".join(sys.argv[2:])
+            sys.stderr.write(
+                f"Error: Invalid preview subcommand {bad_val!r}: expected 'off', 'on', or 'status'.\n"
+                "Usage: fmu preview off|on|status\n"
+            )
+            return 2
+        sock_path = _menubar_socket_path()
+        if op in ("on", "off"):
+            enabled = op == "on"
+            updates: dict[str, Any] = {"livePreview": enabled}
+            if not enabled:
+                updates["liveView"] = False
+            prefs = save_prefs(updates)
+            if not enabled:
+                _preview_watching_file().unlink(missing_ok=True)
+            if Path(sock_path).exists():
+                try:
+                    print(MacNativeEngine(socket_path=sock_path).execute({"livePreview": enabled}))
+                    return 0
+                except (OSError, RuntimeError, TimeoutError):
+                    pass
+            watching = _preview_watching_file().exists()
+            print(
+                f"# fmu-preview livePreview={str(prefs.get('livePreview', True) is not False).lower()} "
+                f"liveView={str(prefs.get('liveView', False) is True).lower()} "
+                f"watching={str(watching).lower()} enabled={str(_preview_enabled()).lower()}"
+            )
+            return 0
+        prefs = load_prefs()
+        watching = _preview_watching_file().exists()
+        print(
+            f"# fmu-preview livePreview={str(prefs.get('livePreview', True) is not False).lower()} "
+            f"liveView={str(prefs.get('liveView', False) is True).lower()} "
+            f"watching={str(watching).lower()} enabled={str(_preview_enabled()).lower()}"
+        )
         return 0
     if len(sys.argv) >= 2 and sys.argv[1] in ("--live-view", "live-view"):
         if len(sys.argv) == 3 and sys.argv[2] in ("on", "off"):

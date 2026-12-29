@@ -297,13 +297,22 @@ def _short_menubar_target(raw_url: str | None) -> str:
 _PREVIEW_FILE_LOCK = threading.Lock()
 _PREVIEW_SEQ = 0
 _SCREENSHOT_SEQ = 0
+DEFAULT_PREVIEW_WATCHING_FILE = "/tmp/fmu-preview-watching"
+
+
+def _preview_watching_file() -> Path:
+    return Path(os.environ.get("FMU_PREVIEW_WATCHING_FILE", DEFAULT_PREVIEW_WATCHING_FILE))
 
 
 def _preview_enabled() -> bool:
     if os.environ.get("FMU_PREVIEW") == "0" or os.environ.get("FMU_MENUBAR") == "0":
         return False
     prefs = load_prefs()
-    return prefs.get("liveView", True) is not False and prefs.get("livePreview", True) is not False
+    if prefs.get("livePreview", True) is False:
+        return False
+    if _preview_watching_file().exists():
+        return True
+    return prefs.get("liveView", False) is True
 
 
 def _write_web_preview_b64(b64_data: str | None) -> str | None:
@@ -316,8 +325,10 @@ def _write_web_preview_b64(b64_data: str | None) -> str | None:
             return None
         with _PREVIEW_FILE_LOCK:
             _PREVIEW_SEQ = (_PREVIEW_SEQ + 1) % 1_000_000
-            tmp_path = Path(f"/tmp/fmu-preview-web-{os.getpid()}-{_PREVIEW_SEQ & 3}.tmp.jpg")
-            final_path = Path("/tmp/fmu-preview-web.jpg")
+            slot = _PREVIEW_SEQ & 7
+            pid = os.getpid()
+            tmp_path = Path(f"/tmp/fmu-preview-web-{pid}-{slot}.tmp.jpg")
+            final_path = Path(f"/tmp/fmu-preview-web-{pid}-{slot}.jpg")
             tmp_path.write_bytes(raw)
             os.replace(tmp_path, final_path)
             return str(final_path)
