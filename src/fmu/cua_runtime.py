@@ -5289,11 +5289,11 @@ class FasterMacUseRuntime:
                 def relogin(endpoint: str) -> bool:
                     return login(login_cua, endpoint, login_url, service)
 
-            def rerecord():
+            def rerecord(_domain_name: str = "", current_action: str = ""):
                 if not adapter:
                     return {}
                 dom_h = str(adapter.get("domain") or site_arg)
-                target_action = action_arg or next(
+                target_action = current_action or action_arg or next(
                     (k for k, v in (adapter.get("actions") or {}).items() if isinstance(v, dict) and v.get("side_effect", "read") == "read"),
                     None,
                 )
@@ -5329,6 +5329,34 @@ class FasterMacUseRuntime:
                 rescan_fetch_fn=lambda u: execute_http_tier1(u, method="GET", timeout_s=10.0),
                 enforce_cooldown=not bool(spec.get("force")),
                 force=bool(spec.get("force")),
+                bg_fetch_fn=self.browser.bg_fetch,
+                tab_fetch_fn=self._lazy_site_tab_fetch,
+            )
+            return json.dumps(res, ensure_ascii=False, indent=2)
+
+        if op in ("authstatus", "auth_status"):
+            from fmu.site_auth import auth_status
+
+            sites_filter = spec.get("sites") if isinstance(spec.get("sites"), list) else None
+            full = bool(spec.get("full"))
+            bg_fn = self.browser.bg_fetch if (full or self.browser.extension_connected()) else None
+            tab_fn = self._lazy_site_tab_fetch if full else None
+            rows = auth_status(
+                sites_filter,
+                full=full,
+                bg_fetch_fn=bg_fn,
+                tab_fetch_fn=tab_fn,
+            )
+            return json.dumps(rows, ensure_ascii=False, indent=2)
+
+        if op in ("authrefresh", "auth_refresh"):
+            from fmu.site_auth import auth_refresh
+
+            sites_filter = spec.get("sites") if isinstance(spec.get("sites"), list) else None
+            force = bool(spec.get("force"))
+            res = auth_refresh(
+                sites_filter,
+                force=force,
                 bg_fetch_fn=self.browser.bg_fetch,
                 tab_fetch_fn=self._lazy_site_tab_fetch,
             )

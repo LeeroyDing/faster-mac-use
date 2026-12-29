@@ -29,11 +29,8 @@ _HEX_NONCE_RE = re.compile(r"^[0-9a-fA-F]{12,}$")
 _EPOCH_MS_RE = re.compile(r"^\d{13}$")
 _EPOCH_S_RE = re.compile(r"^\d{10}$")
 _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_-]{0,63}")
-_PRIVATE = re.compile(r"email|phone|address|otp|verification|passcode|password|secret|token|session|cookie|auth|csrf", re.I)
+_PRIVATE = re.compile(r"email|phone|address|otp|verification|passcode|password|secret|token|session|cookie|csrf|auth(?!or(?:s|_|\b))", re.I)
 _ROUTE = re.compile(r"[a-z][a-z_-]{0,29}[0-9]{0,2}(?:\.json)?")
-_METRICS = {"number", "priority", "count", "total", "unread", "read", "at", "like", "reply",
-            "sys_msg", "up", "isLogin", "hasNextPage", "views", "posts_count", "score", "code",
-            "all", "liked", "notification_type", "unread_notifications", "unread_high_priority_notifications"}
 
 
 def compile_har(path, *, name=None, url=None, observations=None):
@@ -220,7 +217,12 @@ def _action(group, path, hints, sample_args):
     for field in contract.get("required_keys", []):
         for part in field.split("."):
             _field(part)
-    extract["fields"] = [k for k in extract.get("fields", []) if k.split(".")[-1] in _METRICS]
+    safe_fields = []
+    for field in extract.get("fields", []):
+        parts = str(field).split(".")
+        if all(_IDENTIFIER.fullmatch(part) and not hf._is_opaque_blob_value(part) for part in parts) and not _PRIVATE.search(parts[-1]):
+            safe_fields.append(str(field))
+    extract["fields"] = safe_fields
     action = {"side_effect": "read" if read else "write", "tier": {
         "public": "http", "chrome_session": "mv3_fetch"
     }.get(kind, "page_fetch"), "request": request, "args": args, "extract": extract,
@@ -278,14 +280,8 @@ def compile_samples(events, *, name=None, url=None, ui_actions=(), sample_args=N
 
 
 def project(payload, extract, args):
-    """Limit generated output to structural counts and scalar metrics."""
-    data = hf.extract_projection(payload, extract, args)
-    def metrics(row):
-        return {k: v for k, v in row.items() if k.split(".")[-1] in _METRICS and
-                isinstance(v, (int, float)) and abs(v) < 100000000} if isinstance(row, dict) else {}
-    if isinstance(data, list):
-        return [metrics(row) for row in data]
-    return metrics(data)
+    """Project a response payload using the compiled adapter's extract spec."""
+    return hf.extract_projection(payload, extract, args)
 
 
 def coerce_args(action, args):

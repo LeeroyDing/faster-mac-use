@@ -5057,15 +5057,19 @@ class BrowserEngine:
     def stop_network_capture(self, tab_id: str) -> dict[str, Any]:
         sess = self._tabs.get(tab_id)
         if sess is None:
-            return {"ok": False, "tabId": tab_id, "records": [], "actions": []}
+            return {"ok": False, "tabId": tab_id, "records": [], "actions": [], "blockedWrites": []}
         ext_records: list[dict[str, Any]] = []
+        ext_blocked_writes: list[dict[str, Any]] = []
         if sess.is_extension:
             chrome_tid = getattr(sess._raw_page, "chrome_tab_id", None)
             if chrome_tid:
                 try:
                     res = sess._raw_page._rpc("stopNetworkCapture", {}, timeout=10.0, connected_only=True)
-                    if isinstance(res, dict) and isinstance(res.get("records"), list):
-                        ext_records = res["records"]
+                    if isinstance(res, dict):
+                        if isinstance(res.get("records"), list):
+                            ext_records = res["records"]
+                        if isinstance(res.get("blockedWrites"), list):
+                            ext_blocked_writes = res["blockedWrites"]
                 except (ConnectionError, TimeoutError, RuntimeError):
                     if sess._raw_page.reuse_error:
                         raise
@@ -5076,7 +5080,14 @@ class BrowserEngine:
             sess._net_capture_records = []
             sess._net_action_log = []
         records = local_records if len(local_records) >= len(ext_records) else ext_records
-        return {"ok": True, "tabId": tab_id, "capturing": False, "records": records, "actions": actions}
+        return {
+            "ok": True,
+            "tabId": tab_id,
+            "capturing": False,
+            "records": records,
+            "actions": actions,
+            "blockedWrites": ext_blocked_writes,
+        }
 
     def get_captured_network(self, tab_id: str, *, clear: bool = False) -> dict[str, Any]:
         sess = self._tabs.get(tab_id)

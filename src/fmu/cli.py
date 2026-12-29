@@ -1466,14 +1466,40 @@ def _run_site_cli(argv: list[str], *, bin_path: Path | None = None) -> int:
         auth_sub = rest[0]
         auth_rest = rest[1:]
         sites_filter = [t for t in auth_rest if not t.startswith("--")] or None
+        custom_env = bool(os.environ.get("FMU_HOME") or os.environ.get("FMU_SITES_DIR"))
+        entry = bin_path if (bin_path and bin_path.is_file()) else Path(__file__).resolve()
         if auth_sub == "status":
-            rows = auth_status(sites_filter, full="--full" in auth_rest)
+            full = "--full" in auth_rest
+            if custom_env:
+                rows = auth_status(sites_filter, full=full)
+            else:
+                req: dict[str, Any] = {"op": "authStatus", "full": full}
+                if sites_filter:
+                    req["sites"] = sites_filter
+                out = execute_via_daemon({"headlessify": req}, entry)
+                try:
+                    rows = json.loads(out)
+                except ValueError:
+                    sys.stdout.write(out + "\n")
+                    return 1
             sys.stdout.write(json.dumps(rows, ensure_ascii=False, indent=2) + "\n")
             return 0
         if auth_sub == "refresh":
-            res = auth_refresh(sites_filter, force="--force" in auth_rest)
+            force = "--force" in auth_rest
+            if custom_env:
+                res = auth_refresh(sites_filter, force=force)
+            else:
+                req = {"op": "authRefresh", "force": force}
+                if sites_filter:
+                    req["sites"] = sites_filter
+                out = execute_via_daemon({"headlessify": req}, entry)
+                try:
+                    res = json.loads(out)
+                except ValueError:
+                    sys.stdout.write(out + "\n")
+                    return 1
             sys.stdout.write(json.dumps(res, ensure_ascii=False, indent=2) + "\n")
-            return 0 if res.get("ok") else 1
+            return 0 if isinstance(res, dict) and res.get("ok") else 1
         sys.stderr.write("Usage: fmu site auth status [--full] [--json] | refresh [--force] [--json]\n")
         return 2
 

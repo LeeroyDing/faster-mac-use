@@ -1386,8 +1386,12 @@ def detect_soft_api_error(payload: Any) -> str | None:
     if str(payload.get("status") or "").lower() in ("error", "fail", "failed", "unauthorized"):
         msg = str(payload.get("message") or payload.get("msg") or payload.get("error") or "").strip()[:80]
         return f"soft API error (status={payload.get('status')}{': ' + msg if msg else ''})"
-    if isinstance(payload.get("errors"), list) and payload["errors"] and not payload.get("data") and len(payload) <= 3:
-        return f"soft API error (errors={str(payload['errors'][0])[:80]})"
+    if isinstance(payload.get("errors"), list) and payload["errors"]:
+        data_val = payload.get("data")
+        if not data_val or (isinstance(data_val, dict) and all(v is None for v in data_val.values())):
+            first_err = payload["errors"][0]
+            err_msg = str(first_err.get("message") if isinstance(first_err, dict) else first_err)[:80]
+            return f"soft API error (errors={err_msg})"
     has_data = bool(payload.get("data"))
     if not has_data and len(payload) <= 5:
         combined = " ".join(
@@ -1462,6 +1466,14 @@ def verify_contract(status: int, payload: Any, contract: dict[str, Any] | None) 
                 check_target = cand
         if isinstance(check_target, list) and len(check_target) < min_items:
             return False, f"expected >= {min_items} items, got {len(check_target)}"
+    baseline_shape = contract.get("shape_baseline")
+    if isinstance(baseline_shape, dict) and payload is not None:
+        from fmu.site_classify import compare_shapes, shape_of
+
+        cur_shape = shape_of(payload, items_path=baseline_shape.get("list_path"))
+        regressions = compare_shapes(baseline_shape, cur_shape)
+        if regressions:
+            return False, "Silent structural quality degradation: " + "; ".join(r["message"] for r in regressions[:3])
     return True, ""
 
 
@@ -2288,11 +2300,13 @@ def _run_site_action_once(adapter, action_name, args, *, tier, confirm_write, ra
             info = _resolve_dotted(payload, path.rpartition(".")[0])
             if info.get("hasNextPage") is not False:
                 cursor = _resolve_dotted(payload, path)
-    if action.get("compiled"):
+    if raw:
+        data = payload
+    elif action.get("compiled"):
         from fmu.site_compiler import project
         data = project(payload, action["extract"], merged_args)
     else:
-        data = payload if raw else extract_projection(payload, action.get("extract"), merged_args)
+        data = extract_projection(payload, action.get("extract"), merged_args)
     if data is None and payload is None:
         data = res.get("body", "")
     data, output_truncated = cap_site_output(data, max_chars)
@@ -2434,6 +2448,8 @@ class AutoHeadlessifier:
         a2 = dict(args_hint or {}) or self._derive_diff_args(first["scrubbed"], scrubbed, which=1)
         adapter = compile_differential((first["event"], a1), (event, a2), allow_sensitive=False)
         action_name, action = next(iter(adapter["actions"].items()))
+        if "json" in mime.lower():
+            action.setdefault("contract", {})["content_type"] = "json"
 
         checker = clean_call_fn or self.clean_call
         is_public = bool(checker(
