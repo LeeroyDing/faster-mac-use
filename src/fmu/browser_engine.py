@@ -237,36 +237,54 @@ def _live_matching_pids(snapshot: dict[int, int]) -> list[int]:
     return live
 
 
+def _live_tracked_pids(snapshot: dict[int, int], tracked: list[int]) -> list[int]:
+    if not snapshot or not tracked:
+        return []
+    self_pid = os.getpid()
+    live: list[int] = []
+    for pid in tracked:
+        if pid == self_pid:
+            continue
+        expected_start = snapshot.get(pid)
+        if expected_start is None:
+            continue
+        info = proc_info(pid)
+        if info is not None and info.start == expected_start:
+            live.append(pid)
+    return live
+
+
 def _terminate_pid_snapshot(
     snapshot: dict[int, int],
     *,
     grace_s: float = 0.8,
     kill_grace_s: float = 0.5,
 ) -> list[int]:
-    live = _live_matching_pids(snapshot)
-    if not live:
+    tracked = _live_matching_pids(snapshot)
+    if not tracked:
         return []
-    for pid in reversed(live):
+    for pid in reversed(tracked):
         try:
             os.kill(pid, signal.SIGTERM)
         except OSError:
             pass
     deadline = time.monotonic() + max(0.0, float(grace_s))
     while time.monotonic() < deadline:
-        live = _live_matching_pids(snapshot)
+        live = _live_tracked_pids(snapshot, tracked)
         if not live:
             return []
         time.sleep(0.05)
-    for pid in reversed(_live_matching_pids(snapshot)):
+    kill_targets = _live_tracked_pids(snapshot, tracked)
+    for pid in reversed(kill_targets):
         try:
             os.kill(pid, signal.SIGKILL)
         except OSError:
             pass
     kill_deadline = time.monotonic() + max(0.0, float(kill_grace_s))
-    survivors = _live_matching_pids(snapshot)
+    survivors = _live_tracked_pids(snapshot, tracked)
     while survivors and time.monotonic() < kill_deadline:
         time.sleep(0.05)
-        survivors = _live_matching_pids(snapshot)
+        survivors = _live_tracked_pids(snapshot, tracked)
     if survivors:
         print(
             f"# fmu warning: process(es) still alive after SIGKILL: {survivors}",

@@ -1782,11 +1782,13 @@ run().catch(e => { console.error(e); process.exit(1); });
         from contextlib import redirect_stderr
         from unittest.mock import patch
         from fmu.browser_engine import _terminate_pid_snapshot
+        from fmu.sessions import ProcInfo
 
+        # Tracked process stays alive after SIGKILL -> returned and warned.
         kills: list[tuple[int, int]] = []
         stderr_buf = io.StringIO()
         with (
-            patch("fmu.browser_engine._live_matching_pids", return_value=[42424]),
+            patch("fmu.browser_engine.proc_info", return_value=ProcInfo(pid=42424, ppid=1, start=100, name="node")),
             patch("fmu.browser_engine.os.kill", side_effect=lambda pid, sig: kills.append((pid, sig))),
             redirect_stderr(stderr_buf),
         ):
@@ -1795,17 +1797,75 @@ run().catch(e => { console.error(e); process.exit(1); });
         self.assertEqual(survivors, [42424])
         self.assertIn("42424", stderr_buf.getvalue())
 
-        # Process exits after SIGKILL -> returns empty list and prints no warning.
-        stderr_buf2 = io.StringIO()
-        live_seq = iter([[42424], [42424], [42424], []])
+        # Reparented descendant survives parent exit -> still waited on, SIGKILLed, and reported.
+        reparented_kills: list[tuple[int, int]] = []
+        reparented_stderr = io.StringIO()
+        parent_alive = True
+
+        def fake_proc_info(pid: int) -> ProcInfo | None:
+            if pid == 30000:
+                return ProcInfo(pid=30000, ppid=1, start=100, name="node") if parent_alive else None
+            if pid == 50000:
+                return ProcInfo(pid=50000, ppid=30000 if parent_alive else 1, start=200, name="chrome")
+            return None
+
+        def fake_kill(pid: int, sig: int) -> None:
+            nonlocal parent_alive
+            reparented_kills.append((pid, sig))
+            if pid == 30000 and sig == signal.SIGTERM:
+                parent_alive = False
+
         with (
-            patch("fmu.browser_engine._live_matching_pids", side_effect=lambda _s: next(live_seq, [])),
-            patch("fmu.browser_engine.os.kill"),
-            redirect_stderr(stderr_buf2),
+            patch("fmu.browser_engine.proc_info", side_effect=fake_proc_info),
+            patch("fmu.browser_engine.os.kill", side_effect=fake_kill),
+            redirect_stderr(reparented_stderr),
         ):
-            survivors2 = _terminate_pid_snapshot({42424: 100}, grace_s=0.0, kill_grace_s=0.5)
-        self.assertEqual(survivors2, [])
-        self.assertEqual(stderr_buf2.getvalue(), "")
+            reparented_survivors = _terminate_pid_snapshot(
+                {30000: 100, 50000: 200},
+                grace_s=0.0,
+                kill_grace_s=0.06,
+            )
+        self.assertEqual(
+            reparented_kills,
+            [(50000, signal.SIGTERM), (30000, signal.SIGTERM), (50000, signal.SIGKILL)],
+        )
+        self.assertEqual(reparented_survivors, [50000])
+        self.assertIn("50000", reparented_stderr.getvalue())
+
+        # Reparented PID whose start time changed (PID reuse) -> NOT SIGKILLed or reported.
+        reused_kills: list[tuple[int, int]] = []
+        reused_stderr = io.StringIO()
+        reused_phase = {"reused": False}
+
+        def fake_reused_proc_info(pid: int) -> ProcInfo | None:
+            if pid == 30000:
+                return None if reused_phase["reused"] else ProcInfo(pid=30000, ppid=1, start=100, name="node")
+            if pid == 50000:
+                return (
+                    ProcInfo(pid=50000, ppid=1, start=999, name="other")
+                    if reused_phase["reused"]
+                    else ProcInfo(pid=50000, ppid=30000, start=200, name="chrome")
+                )
+            return None
+
+        def fake_reused_kill(pid: int, sig: int) -> None:
+            reused_kills.append((pid, sig))
+            if pid == 30000 and sig == signal.SIGTERM:
+                reused_phase["reused"] = True
+
+        with (
+            patch("fmu.browser_engine.proc_info", side_effect=fake_reused_proc_info),
+            patch("fmu.browser_engine.os.kill", side_effect=fake_reused_kill),
+            redirect_stderr(reused_stderr),
+        ):
+            reused_survivors = _terminate_pid_snapshot(
+                {30000: 100, 50000: 200},
+                grace_s=0.0,
+                kill_grace_s=0.06,
+            )
+        self.assertEqual(reused_kills, [(50000, signal.SIGTERM), (30000, signal.SIGTERM)])
+        self.assertEqual(reused_survivors, [])
+        self.assertEqual(reused_stderr.getvalue(), "")
 
     def test_close_warm_site_tabs_bounds_blocking_liveness_check(self) -> None:
         import threading
